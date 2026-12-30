@@ -69,7 +69,7 @@ else
 fi
 [ -f "$BLOCK" ] || : > "$BLOCK"
 chmod 644 "$BLOCK"
-[ -f "$OPTS" ] || echo '{"auto": true, "keep": true, "wifi": true, "roam": true, "nm": true, "wide": false, "ttl": false, "update": true}' > "$OPTS"
+[ -f "$OPTS" ] || echo '{"auto": true, "keep": true, "wifi": true, "roam": true, "nm": true, "offline": true, "wide": false, "ttl": false, "update": true}' > "$OPTS"
 chmod 644 "$OPTS"
 
 opt_on() { grep -Eq "\"$1\": *true" "$OPTS" 2>/dev/null; }
@@ -351,7 +351,9 @@ try_variant() {
   variant_spec "$v"
   stop_ap
   freq=$(wfreq "$dev")
-  if [ -z "$freq" ]; then STEP="wifi"; WHY="Wi-Fi link lost"; return 1; fi
+  if [ -z "$freq" ]; then
+    if [ "$OFFLINE" = 1 ]; then freq=2437; else STEP="wifi"; WHY="Wi-Fi link lost"; return 1; fi
+  fi
   if [ "$BAND5" = 1 ]; then
     pick5 || { STEP="channel"; WHY="no usable 5 GHz channel"; return 1; }
     ch=$G_CH
@@ -389,13 +391,33 @@ nohost() {
   iw phy 2>/dev/null | awk -v f="$1" '$1=="*" && int($2)==f && $3=="MHz" && /disabled|no IR/ {bad=1} END{exit !bad}'
 }
 
+offline_ok() { ! grep -Eq '"offline": *false' "$OPTS" 2>/dev/null; }
+
+go_offline() {
+  if [ "$(nmcli radio wifi)" = disabled ]; then
+    : > /run/hotspot-radio
+    nmcli radio wifi on >/dev/null 2>&1
+    rfkill unblock wifi 2>/dev/null
+    for i in $(seq 1 10); do [ -n "$(wdev)" ] && break; sleep 1; done
+    sleep 2
+    : > "$BUSY"
+    nmcli device disconnect "$(wdev)" >/dev/null 2>&1
+    rm -f "$BUSY"
+  fi
+  OFFLINE=1
+  log "starting without a Wi-Fi connection"
+}
+
 start_ap() {
   local order v first m summary= ok=
   log "start requested: cmd=$CMD reason=${AP_REASON:-user}"
   dev=$(wdev)
   [ -n "$dev" ] || { echo "No Wi-Fi interface found"; exit 1; }
   freq=$(wfreq "$dev")
-  [ -n "$freq" ] || { echo "Wi-Fi is not connected"; exit 1; }
+  OFFLINE=
+  if [ -z "$freq" ]; then
+    if [ "$CMD" = start ] && offline_ok; then go_offline; freq=2437; else echo "Wi-Fi is not connected"; exit 1; fi
+  fi
   [ "$freq" -le 2500 ] || [ -e "$FLAG5" ] || { echo "Wi-Fi is on 5 GHz, hotspot needs 2.4 GHz"; exit 1; }
   if [ "$freq" -le 2500 ] && nohost "$freq"; then
     echo 1 > "$WANT"
@@ -403,7 +425,7 @@ start_ap() {
     echo "This card cannot host on the current Wi-Fi channel. The hotspot starts when the laptop is on one it can."
     exit 1
   fi
-  if [ "$freq" -le 2500 ]; then
+  if [ -z "$OFFLINE" ] && [ "$freq" -le 2500 ]; then
     pin
     freq=$(wfreq "$dev")
     [ -n "$freq" ] || { unpin; echo "Wi-Fi is not connected"; exit 1; }
@@ -426,6 +448,7 @@ start_ap() {
   if [ -z "$ok" ]; then log "start failed:$summary"; stop_ap; unpin; echo "Failed to start:$summary"; exit 1; fi
   echo "$v" > "$VARIANT_FILE"
   rm -f "$RESUME"
+  [ "$OFFLINE" = 1 ] && : > "$RUN/offline"
   sleep 1
   while read -r m; do
     [ -n "$m" ] && acl deny_acl ADD_MAC "$m" >/dev/null
@@ -456,7 +479,7 @@ case "$1" in
     ;;
   pause)
     d=$(wdev)
-    if [ "$(nmcli radio wifi)" = disabled ] || [ -z "$(wfreq "$d")" ]; then stop_ap; fi
+    if [ "$(nmcli radio wifi)" = disabled ] || { [ -z "$(wfreq "$d")" ] && [ ! -e "$RUN/offline" ]; }; then stop_ap; fi
     ;;
   yield) if [ -n "$(sys_ap)" ]; then echo 0 > "$WANT"; stop_ap; unpin; rm -f "$RESUME"; fi ;;
   opt)
@@ -464,7 +487,7 @@ case "$1" in
 import json, sys
 p = "/etc/ap-routr/keeper.json"
 d = json.load(open(p))
-if sys.argv[1] in ("auto", "keep", "wifi", "roam", "nm", "wide", "ttl", "update"):
+if sys.argv[1] in ("auto", "keep", "wifi", "roam", "nm", "offline", "wide", "ttl", "update"):
     d[sys.argv[1]] = sys.argv[2] == "1"
 json.dump(d, open(p, "w"))
 PY
@@ -475,6 +498,7 @@ PY
     unpin
     rm -f "$RESUME"
     stop_sys
+    if [ -e /run/hotspot-radio ]; then nmcli radio wifi off >/dev/null 2>&1; rm -f /run/hotspot-radio; fi
     if ap_up || [ -n "$(sys_ap)" ]; then echo "Failed to stop"; exit 1; fi
     echo "Stopped"
     ;;
