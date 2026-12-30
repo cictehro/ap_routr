@@ -3,6 +3,7 @@ getent group hsportal >/dev/null || groupadd -r hsportal
 
 if command -v semodule >/dev/null && selinuxenabled 2>/dev/null; then
   semodule -i /usr/lib/ap-routr/ap-routr.cil || echo "Could not load the SELinux rule"
+  restorecon -RF /usr/lib/ap-routr
 fi
 
 if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then

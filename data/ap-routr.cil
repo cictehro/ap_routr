@@ -4,3 +4,4 @@
     (allow dnsmasq_t howl_port_t (udp_socket (name_bind)))
     (portcon tcp 5353 (system_u object_r dns_port_t ((s0) (s0))))
 )
+(filecon "/usr/lib/ap-routr/(helper|keeper|portal|portal-window|portal-show|run|report|migrate|update|hostapd)" file (system_u object_r bin_t ((s0) (s0))))
