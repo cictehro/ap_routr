@@ -2,5 +2,5 @@
     (allow dnsmasq_t var_run_t (dir (getattr search open read write add_name remove_name)))
     (allow dnsmasq_t var_run_t (file (getattr create open read write append unlink)))
     (allow dnsmasq_t howl_port_t (udp_socket (name_bind)))
-    (allow dnsmasq_t howl_port_t (tcp_socket (name_bind)))
+    (portcon tcp 5353 (system_u object_r dns_port_t ((s0) (s0))))
 )
