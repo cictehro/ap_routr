@@ -1,0 +1,8 @@
+table ip hotspot_ttl_in
+delete table ip hotspot_ttl_in
+table ip hotspot_ttl_in {
+    chain prerouting {
+        type filter hook prerouting priority mangle; policy accept;
+        iifname != "ap0" ip daddr != 224.0.0.0/4 ip ttl < 2 counter ip ttl set 64
+    }
+}

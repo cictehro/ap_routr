@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Hotspot
+Exec=ap-routr
+Icon=ap-routr
+Terminal=false
+Categories=Network;
+StartupWMClass=local.hotspot.control

@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+import sys
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("WebKit", "6.0")
+from gi.repository import Gio, Gtk, WebKit
+
+def activate(app):
+    view = WebKit.WebView(network_session=WebKit.NetworkSession.new_ephemeral())
+    view.connect("create", lambda v, action: v.load_uri(action.get_request().get_uri()))
+    view.load_uri(sys.argv[1])
+    window = Gtk.ApplicationWindow(application=app, title="Wi-Fi login", default_width=480, default_height=720)
+    window.set_child(view)
+    window.present()
+
+app = Gtk.Application(application_id="local.hotspot.portal", flags=Gio.ApplicationFlags.NON_UNIQUE)
+app.connect("activate", activate)
+app.run([])

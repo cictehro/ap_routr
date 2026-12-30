@@ -1,0 +1,56 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      matrix:
+        include:
+          - target: fedora
+            image: fedora:latest
+            setup: dnf install -y gcc make tar gzip curl python3 pkgconf-pkg-config libnl3-devel
+          - target: suse
+            image: opensuse/tumbleweed
+            setup: zypper --non-interactive install gcc make tar gzip curl python3 pkg-config libnl3-devel
+          - target: debian
+            image: ubuntu:24.04
+            setup: apt-get update && apt-get install -y gcc make curl ca-certificates python3 pkg-config libnl-3-dev libnl-genl-3-dev
+          - target: arch
+            image: archlinux:latest
+            setup: pacman -Syu --noconfirm gcc make tar gzip curl python pkgconf libnl
+    steps:
+      - run: ${{ matrix.setup }}
+      - uses: actions/checkout@v4
+      - name: nfpm
+        run: curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.41.3/nfpm_2.41.3_Linux_x86_64.tar.gz | tar -xz -C /usr/local/bin nfpm
+      - run: packaging/build.sh ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(cat VERSION)"
+          gh release view "$tag" >/dev/null 2>&1 && exit 0
+          (cd dist && sha256sum ap-routr_* > SHA256SUMS)
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "$tag" --notes ""

@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+import glob, grp, os, pwd, re, select, signal, subprocess, sys, threading, time
+
+GROUP = "hsportal"
+RUN = "/run/hotspot-portal"
+TABLE = "hotspot_portal"
+PROBE = "http://connectivitycheck.gstatic.com/generate_204"
+WINDOW = "/usr/lib/ap-routr/portal-window"
+LOG = "/var/log/ap-routr.log"
+CURL_BASE = ["curl", "-4", "-s", "--noproxy", "*", "-o", "/dev/null", "-w", "%{http_code} %{redirect_url}", PROBE]
+FAST, SLOW = "1.5", "3"
+
+def run(*c, text=None):
+    try:
+        r = subprocess.run(c, input=text, capture_output=True, text=True, timeout=15)
+        return r.returncode, r.stdout.strip()
+    except Exception:
+        return 1, ""
+
+def log(text):
+    try:
+        with open(LOG, "a") as f:
+            f.write(f"{time.strftime('%F %T')} portal {text}\n")
+    except OSError:
+        pass
+
+def wifi():
+    for line in run("nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device")[1].splitlines():
+        dev, kind, state = (line.split(":") + ["", ""])[:3]
+        if kind == "wifi" and state.startswith("connected") and not dev.startswith(("ap", "p2p")):
+            return dev
+    return None
+
+def value(dev, field):
+    return run("nmcli", "-g", field, "device", "show", dev)[1]
+
+def vpn_mark():
+    m = re.search(r"not from all fwmark (0x[0-9a-f]+)", run("ip", "rule")[1])
+    return m.group(1) if m else "0x7777"
+
+def close_path():
+    run("nft", "delete", "table", "inet", TABLE)
+    while run("ip", "rule", "del", "pref", "10", "lookup", "main")[0] == 0:
+        pass
+
+def open_path(dev, servers):
+    close_path()
+    gid = grp.getgrnam(GROUP).gr_gid
+    mark = vpn_mark()
+    os.makedirs(RUN, exist_ok=True)
+    os.chmod(RUN, 0o755)
+    for name, body in (("resolv.conf", "".join(f"nameserver {s}\n" for s in servers)), ("nsswitch.conf", "passwd: files\ngroup: files\nhosts: files dns\n")):
+        with open(f"{RUN}/{name}", "w") as f:
+            f.write(body)
+        os.chmod(f"{RUN}/{name}", 0o644)
+    rules = f"""table inet {TABLE} {{
+    chain login_mark {{
+        type route hook output priority -140; policy accept;
+        meta skgid {gid} meta nfproto ipv4 oifname != "lo" meta mark set {mark}
+    }}
+    chain login_guard {{
+        type filter hook output priority -5; policy accept;
+        meta skgid {gid} meta nfproto ipv6 oifname != "lo" reject
+    }}
+    chain login_fence {{
+        type filter hook postrouting priority -5; policy accept;
+        meta skgid {gid} oifname != "lo" oifname != "{dev}" drop
+    }}
+    chain login_nat {{
+        type nat hook postrouting priority 95; policy accept;
+        meta mark {mark} oifname "{dev}" masquerade
+    }}
+}}
+"""
+    if run("nft", "-f", "-", text=rules)[0] or run("ip", "rule", "add", "pref", "10", "fwmark", mark, "lookup", "main")[0]:
+        close_path()
+        return False
+    return True
+
+def isolated(user, command, env=()):
+    script = f'mount --bind {RUN}/resolv.conf /etc/resolv.conf && mount --bind {RUN}/nsswitch.conf /etc/nsswitch.conf && exec "$@"'
+    groups = "--clear-groups" if user == "nobody" else "--init-groups"
+    return ["unshare", "-m", "sh", "-c", script, "sh", "setpriv", f"--reuid={user}", f"--regid={GROUP}", groups, "env", *env, *command]
+
+def probe(*prefix):
+    code, out = run(*prefix, *CURL_BASE[:-1], "-m", FAST, CURL_BASE[-1])
+    if code == 28:
+        code, out = run(*prefix, *CURL_BASE[:-1], "-m", SLOW, CURL_BASE[-1])
+    return out
+
+def state(output):
+    code, _, url = output.partition(" ")
+    if code == "204":
+        return "online", ""
+    if code.startswith(("2", "3")):
+        return "portal", url or PROBE
+    return "down", ""
+
+def session():
+    for line in run("loginctl", "list-sessions", "--no-legend")[1].splitlines():
+        info = dict(x.split("=", 1) for x in run("loginctl", "show-session", line.split()[0], "-p", "Type", "-p", "Active", "-p", "Name")[1].splitlines())
+        if info.get("Active") == "yes" and info.get("Type") in ("wayland", "x11"):
+            return info["Name"]
+    return None
+
+def window(url):
+    user = session()
+    if not user:
+        return None
+    u = pwd.getpwnam(user)
+    runtime = f"/run/user/{u.pw_uid}"
+    sockets = [s for s in glob.glob(f"{runtime}/wayland-*") if not s.endswith(".lock")]
+    env = [f"HOME={u.pw_dir}", f"USER={user}", f"XDG_RUNTIME_DIR={runtime}", f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus", "DISPLAY=:0"]
+    if sockets:
+        env.append(f"WAYLAND_DISPLAY={os.path.basename(sockets[0])}")
+    return subprocess.Popen(isolated(user, [WINDOW, url], env), start_new_session=True)
+
+def stop(proc):
+    if proc.poll() is None:
+        os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+
+WINDOW_LOCK = threading.Lock()
+
+def handle(dev, key, dismissed, force=False):
+    if not WINDOW_LOCK.acquire(blocking=False):
+        return
+    try:
+        _handle(dev, key, dismissed, force)
+    finally:
+        WINDOW_LOCK.release()
+
+def _handle(dev, key, dismissed, force):
+    servers = [s for s in re.split(r"[ |]+", value(dev, "IP4.DNS")) if s]
+    if not servers or not open_path(dev, servers):
+        return
+    proc = None
+    try:
+        found, url = state(probe(*isolated("nobody", [])))
+        log(f"checked outside VPN: {found}")
+        write_status("needed" if found == "portal" else "none")
+        if found != "portal" or (not force and time.monotonic() - dismissed.get(key, -300) < 300):
+            return
+        proc = window(url)
+        if not proc:
+            log("login page found but no graphical session")
+            return
+        log("login window opened")
+        start = time.monotonic()
+        while proc.poll() is None and time.monotonic() - start < 300:
+            time.sleep(2)
+            if wifi() != dev or value(dev, "IP4.ADDRESS") != key[1]:
+                return
+            if state(probe(*isolated("nobody", [])))[0] == "online":
+                write_status("none")
+                return
+        dismissed[key] = time.monotonic()
+        write_status("none")
+    finally:
+        if proc:
+            stop(proc)
+        close_path()
+
+PIDFILE = "/run/hotspot-portal.pid"
+STATUS = "/run/hotspot-portal-status"
+requested = threading.Event()
+
+def write_status(word):
+    try:
+        with open(STATUS, "w") as f:
+            f.write(word)
+        os.chmod(STATUS, 0o644)
+    except OSError:
+        pass
+
+def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGUSR1, lambda *_: requested.set())
+    close_path()
+    os.makedirs(os.path.dirname(PIDFILE), exist_ok=True)
+    with open(PIDFILE, "w") as f:
+        f.write(str(os.getpid()))
+    write_status("none")
+    seen, checked, dismissed = None, 0, {}
+    wake, ring = os.pipe()
+    os.set_blocking(ring, False)
+    os.set_blocking(wake, False)
+    signal.set_wakeup_fd(ring, warn_on_full_buffer=False)
+    monitor = None
+    while True:
+        if monitor is None or monitor.poll() is not None:
+            monitor = subprocess.Popen(["nmcli", "monitor"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            os.set_blocking(monitor.stdout.fileno(), False)
+        ready = select.select([monitor.stdout, wake], [], [], max(0.5, 10 - (time.monotonic() - checked)))[0]
+        if ready:
+            time.sleep(0.3)
+            for fd in (monitor.stdout.fileno(), wake):
+                try:
+                    while os.read(fd, 4096):
+                        pass
+                except BlockingIOError:
+                    pass
+        dev = wifi()
+        asked = requested.is_set()
+        if asked:
+            requested.clear()
+        if not dev:
+            seen, checked = None, time.monotonic()
+            write_status("none")
+            continue
+        key = (value(dev, "GENERAL.CON-UUID"), value(dev, "IP4.ADDRESS"))
+        if not key[1]:
+            checked = time.monotonic()
+            continue
+        if asked:
+            handle(dev, key, dismissed, force=True)
+            seen, checked = key, time.monotonic()
+            continue
+        if key == seen and time.monotonic() - checked < 10:
+            continue
+        seen = key
+        found = state(probe())[0]
+        if found == "online":
+            write_status("none")
+        else:
+            log(f"connectivity: {found}")
+            handle(dev, key, dismissed)
+        checked = time.monotonic()
+
+if __name__ == "__main__":
+    main()

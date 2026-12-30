@@ -1,0 +1,13 @@
+[Unit]
+Description=Hotspot keeper
+After=NetworkManager.service firewalld.service
+Wants=NetworkManager.service
+
+[Service]
+ExecStart=/usr/lib/ap-routr/keeper
+Restart=always
+RestartSec=5
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

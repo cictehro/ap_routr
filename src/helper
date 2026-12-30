@@ -1,0 +1,534 @@
+#!/bin/bash
+ETC=/etc/ap-routr
+LIB=/usr/lib/ap-routr
+CONF=$ETC/control.conf
+BLOCK=$ETC/blocked
+OPTS=$ETC/keeper.json
+LOG=/var/log/ap-routr.log
+SSID=
+PASS=
+HIDDEN=0
+WANT=$ETC/want
+export LC_ALL=C.UTF-8
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+ap_up() { iw dev | grep -q 'Interface ap0'; }
+wdev() { iw dev | awk '$1=="Interface" && $2!~/^ap/ {print $2; exit}'; }
+wfreq() { iw dev "$1" link 2>/dev/null | awk '/freq:/ {print int($2)}'; }
+wanted() { [ "$(cat "$WANT" 2>/dev/null)" = 1 ]; }
+sys_ap() {
+  local u t
+  nmcli -t -f UUID,TYPE connection show --active 2>/dev/null | while IFS=: read -r u t; do
+    [ "$t" = 802-11-wireless ] || continue
+    [ "$(nmcli -g 802-11-wireless.mode connection show uuid "$u" 2>/dev/null)" = ap ] && echo "$u"
+  done
+}
+stop_sys() {
+  local u
+  for u in $(sys_ap); do
+    nmcli connection down uuid "$u" >/dev/null 2>&1
+  done
+}
+
+if [ "$1" = status ]; then
+  if ap_up; then
+    echo "app $(iw dev ap0 station dump 2>/dev/null | grep -c '^Station ')"
+  elif [ -n "$(sys_ap)" ]; then
+    echo system
+  else
+    echo off
+  fi
+  exit 0
+fi
+
+save_conf() {
+  printf 'SSID=%q\nPASS=%q\nHIDDEN=%q\n' "$SSID" "$PASS" "$HIDDEN" > "$CONF"
+  chmod 600 "$CONF"
+}
+
+log() { echo "$(date '+%F %T') helper[$$] $*" >> "$LOG"; }
+
+default_name() {
+  local n
+  n=$(hostnamectl --pretty 2>/dev/null)
+  [ -n "$n" ] || n=$(hostname 2>/dev/null || cat /etc/hostname)
+  n=${n%%.*}
+  while [ "$(printf %s "$n" | wc -c)" -gt 32 ]; do n=${n%?}; done
+  printf %s "${n:-Laptop}"
+}
+
+random_pass() { tr -dc 'a-hjkmnp-z2-9' < /dev/urandom | head -c 12; }
+
+[ -d "$ETC" ] || mkdir -p -m 755 "$ETC"
+if [ -f "$CONF" ]; then
+  . "$CONF"
+else
+  SSID=$(default_name)
+  PASS=$(random_pass)
+  save_conf
+fi
+[ -f "$BLOCK" ] || : > "$BLOCK"
+chmod 644 "$BLOCK"
+[ -f "$OPTS" ] || echo '{"auto": true, "keep": true, "wifi": true, "roam": true, "nm": true, "wide": false, "ttl": false, "update": true}' > "$OPTS"
+chmod 644 "$OPTS"
+
+opt_on() { grep -Eq "\"$1\": *true" "$OPTS" 2>/dev/null; }
+
+he_ok() {
+  [ -x "$LIB/hostapd" ] || return 1
+  iw phy 2>/dev/null | awk '/Band 1:/ {b=1; next} /Band [0-9]+:/ {b=0} b && /HE Iftypes:.*AP([ ,]|$)/ {found=1} END{exit !found}'
+}
+RUN=/run/hotspot-ap
+GW=192.168.12.1
+NET=192.168.12.0/24
+VARIANT_FILE=$ETC/variant
+FLAG5=$ETC/5ghz
+ERR5=$ETC/5ghz.error
+BAND5=0
+HTX=0
+HE=0
+PIN=/run/hotspot-pin
+RESUME=/run/hotspot-resume
+BUSY=/run/hotspot-pinning
+
+unpin() {
+  local u old
+  [ -e "$PIN" ] || return 0
+  { read -r u; read -r old; } < "$PIN"
+  nmcli connection modify --temporary uuid "$u" 802-11-wireless.band "$old" >/dev/null 2>&1
+  rm -f "$PIN"
+}
+
+pin() {
+  local u cur old i
+  u=$(nmcli -g GENERAL.CON-UUID device show "$dev" 2>/dev/null)
+  cur=$(iw dev "$dev" link 2>/dev/null | awk '/^Connected to/ {print toupper($3)}')
+  [ -n "$u" ] && [ -n "$cur" ] || return 0
+  old=$(nmcli -g 802-11-wireless.band connection show uuid "$u" 2>/dev/null)
+  [ "$old" = bg ] && return 0
+  stop_ap
+  unpin
+  old=$(nmcli -g 802-11-wireless.band connection show uuid "$u" 2>/dev/null)
+  printf '%s\n%s\n' "$u" "$old" > "$PIN"
+  : > "$BUSY"
+  if ! { nmcli connection modify --temporary uuid "$u" 802-11-wireless.band bg && nmcli --wait 30 connection up uuid "$u" ifname "$dev" ap "$cur"; } >/dev/null 2>&1; then
+    unpin
+    nmcli --wait 30 connection up uuid "$u" ifname "$dev" >/dev/null 2>&1
+  fi
+  rm -f "$BUSY"
+  for i in $(seq 1 20); do
+    [ -n "$(wfreq "$dev")" ] && break
+    sleep 1
+  done
+}
+
+ctrl_dir() { [ -S "$RUN/ctrl/ap0" ] && echo "$RUN/ctrl"; }
+acl() { local d; d=$(ctrl_dir); [ -n "$d" ] && hostapd_cli -p "$d" -i ap0 "$@"; }
+valid_mac() { [[ "$1" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]]; }
+
+fwrule() {
+  local op=$1 t=$2
+  shift 2
+  if [ "$op" = -D ]; then
+    while iptables -w $t -D "$@" 2>/dev/null; do :; done
+  else
+    iptables -w $t -I "$@"
+  fi
+}
+
+fw() {
+  local op=$1 w=$2 rc=0
+  fwrule "$op" "-t nat" POSTROUTING -s "$NET" ! -o ap0 -j MASQUERADE || rc=1
+  fwrule "$op" "" FORWARD -i ap0 -s "$NET" -j ACCEPT || rc=1
+  fwrule "$op" "" FORWARD -d "$NET" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || rc=1
+  fwrule "$op" "-t mangle" FORWARD -i ap0 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu || rc=1
+  fwrule "$op" "-t mangle" FORWARD -o ap0 -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu || rc=1
+  fwrule "$op" "" INPUT -i ap0 -j ACCEPT || rc=1
+  fwrule "$op" "" INPUT -p tcp -m tcp --dport 5353 -j ACCEPT || rc=1
+  fwrule "$op" "" INPUT -p udp -m udp --dport 5353 -j ACCEPT || rc=1
+  fwrule "$op" "" INPUT -p udp -m udp --dport 67 -j ACCEPT || rc=1
+  fwrule "$op" "-t nat" PREROUTING -s "$NET" -d "$GW" -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 5353 || rc=1
+  fwrule "$op" "-t nat" PREROUTING -s "$NET" -d "$GW" -p udp -m udp --dport 53 -j REDIRECT --to-ports 5353 || rc=1
+  if [ "$op" = -D ] && [ -n "$w" ]; then
+    fwrule -D "" FORWARD -i "$w" -d "$NET" -j ACCEPT
+  fi
+  return $rc
+}
+
+ttl_on() {
+  nft delete table ip hotspot_ttl >/dev/null 2>&1
+  nft add table ip hotspot_ttl || return 1
+  nft add chain ip hotspot_ttl post '{ type filter hook postrouting priority mangle ; policy accept ; }' || return 1
+  nft add rule ip hotspot_ttl post ip saddr "$NET" oifname != ap0 ip ttl set 64 || return 1
+  nft -f "$LIB/ttl-in.nft" || return 1
+}
+
+ttl_off() {
+  nft delete table ip hotspot_ttl >/dev/null 2>&1
+  nft delete table inet hotspot_ttl_in >/dev/null 2>&1
+}
+
+stop_ap() {
+  local d w
+  if ap_up; then
+    log "stopping ap0: cmd=$CMD reason=${AP_REASON:-user} wifi=$(wfreq "$(wdev)")MHz hostapd=$(systemctl is-active hotspot-ap.service 2>/dev/null) dnsmasq=$(systemctl is-active hotspot-dns.service 2>/dev/null)"
+  fi
+  d=$(cat "$RUN/dev" 2>/dev/null)
+  w=$(wdev)
+  systemctl stop hotspot-ap.service hotspot-dns.service 2>/dev/null
+  systemctl reset-failed hotspot-ap.service hotspot-dns.service 2>/dev/null
+  [ -n "$d" ] && fw -D "$d" >/dev/null 2>&1
+  [ -n "$w" ] && [ "$w" != "$d" ] && fw -D "$w" >/dev/null 2>&1
+  ttl_off
+  ap_up && iw dev ap0 del 2>/dev/null
+  rm -rf "$RUN"
+  return 0
+}
+
+mac_incr() {
+  local base last i cand
+  base=$(cat "/sys/class/net/$dev/address")
+  last=${base##*:}
+  base=${base%:*}
+  for i in $(seq 1 255); do
+    cand="$base:$(printf '%02x' "$(((16#$last + i) % 256))")"
+    if ! grep -qiFx "$cand" /sys/class/net/*/address 2>/dev/null; then echo "$cand"; return 0; fi
+  done
+  return 1
+}
+
+mac_alt() {
+  local base a b c d rest cand i
+  base=$(cat "/sys/class/net/$dev/address")
+  IFS=: read -r a b c d rest <<< "$base"
+  for i in $(seq 1 255); do
+    cand="$a:$b:$c:$(printf '%02x' "$(((16#$d + i) % 256))"):$rest"
+    if ! grep -qiFx "$cand" /sys/class/net/*/address 2>/dev/null; then echo "$cand"; return 0; fi
+  done
+  return 1
+}
+
+sta_ht() {
+  local info f w c
+  info=$(iw dev "$dev" info 2>/dev/null)
+  f=$(printf '%s\n' "$info" | sed -n 's/.*channel [0-9]* (\([0-9]*\) MHz).*/\1/p' | head -1)
+  w=$(printf '%s\n' "$info" | sed -n 's/.*width: \([0-9]*\) MHz.*/\1/p' | head -1)
+  c=$(printf '%s\n' "$info" | sed -n 's/.*center1: \([0-9]*\) MHz.*/\1/p' | head -1)
+  if [ "$w" = 40 ] && [ -n "$c" ] && [ -n "$f" ]; then
+    if [ "$c" -gt "$f" ]; then echo '[HT40+]'; else echo '[HT40-]'; fi
+  fi
+}
+
+allowed5() {
+  local phy
+  phy=$(iw dev "$dev" info 2>/dev/null | sed -n 's/.*wiphy \([0-9][0-9]*\).*/phy\1/p' | head -1)
+  [ -n "$phy" ] || return 1
+  iw phy "$phy" info 2>/dev/null | awk '/MHz \[[0-9]+\]/ { if ($0 !~ /disabled|no IR|radar/) { match($0, /\[[0-9]+\]/); c = substr($0, RSTART + 1, RLENGTH - 2); if (c + 0 >= 36) print c } }'
+}
+
+pick5() {
+  local al c n bn=999 blk p ok best=
+  al=" $(allowed5 | tr '\n' ' ') "
+  for blk in "36 40 44 48 42" "149 153 157 161 155"; do
+    set -- $blk
+    ok=1
+    for c in $1 $2 $3 $4; do
+      case "$al" in *" $c "*) ;; *) ok=0 ;; esac
+    done
+    [ "$ok" = 1 ] || continue
+    n=0
+    for c in $1 $2 $3 $4; do
+      n=$((n + $(nmcli -t -f CHAN dev wifi list --rescan no 2>/dev/null | grep -cx "$c")))
+    done
+    if [ "$n" -lt "$bn" ]; then bn=$n; best=$blk; fi
+  done
+  if [ -n "$best" ]; then
+    set -- $best
+    G_CH=$1; G_HT='[HT40+]'; G_W=1; G_CEN=$5
+    return 0
+  fi
+  for p in "36 40" "44 48" "149 153" "157 161"; do
+    set -- $p
+    case "$al" in
+      *" $1 "*)
+        case "$al" in *" $2 "*) G_CH=$1; G_HT='[HT40+]'; G_W=0; G_CEN=0; return 0 ;; esac ;;
+    esac
+  done
+  for c in 36 40 44 48 149 153 157 161 165; do
+    case "$al" in *" $c "*) G_CH=$c; G_HT=; G_W=0; G_CEN=0; return 0 ;; esac
+  done
+  return 1
+}
+
+make_iface() {
+  local mode=$1 mac= err i up=0
+  if ip link show ap0 >/dev/null 2>&1; then
+    iw dev ap0 del 2>/dev/null
+    for i in $(seq 1 10); do
+      [ -e /sys/class/net/ap0 ] || break
+      sleep 0.5
+    done
+  fi
+  sleep 1
+  if [ "$mode" = alt ]; then mac=$(mac_alt); else mac=$(mac_incr); fi
+  [ -n "$mac" ] || { STEP="mac"; WHY="no free address"; return 1; }
+  local ty=__ap
+  [ "$BAND5" = 1 ] && ty=__p2pgo
+  err=$(iw dev "$dev" interface add ap0 type "$ty" addr "$mac" 2>&1) || { STEP="iw add"; WHY=$err; return 1; }
+  nmcli device set ap0 managed no >/dev/null 2>&1
+  for i in $(seq 1 10); do
+    nmcli -t -f DEVICE,STATE device 2>/dev/null | grep -q '^ap0:unmanaged' && break
+    sleep 0.5
+  done
+  err=$(ip link set dev ap0 down 2>&1) || { STEP="link down"; WHY=$err; return 1; }
+  ip addr flush dev ap0 >/dev/null 2>&1
+  for i in $(seq 1 8); do
+    if err=$(ip link set dev ap0 up 2>&1); then up=1; break; fi
+    sleep 1
+  done
+  [ "$up" = 1 ] || { STEP="link up"; WHY=$err; return 1; }
+  err=$(ip addr add "$GW/24" broadcast 192.168.12.255 dev ap0 2>&1) || { STEP="address"; WHY=$err; return 1; }
+  firewall-cmd --zone=trusted --change-interface=ap0 >/dev/null 2>&1
+  return 0
+}
+
+write_conf() {
+  local n=$1 ht=$2 hex mtu
+  hex=$(printf %s "$SSID" | od -An -tx1 | tr -d ' \n')
+  mtu=$(cat "/sys/class/net/$dev/mtu" 2>/dev/null)
+  mkdir -p "$RUN/ctrl"
+  {
+    printf '%s\n' "interface=ap0" "driver=nl80211" "ctrl_interface=$RUN/ctrl" "ctrl_interface_group=0"
+    printf '%s\n' "ssid2=$hex" "utf8_ssid=1" "beacon_int=100"
+    printf '%s\n' "ignore_broadcast_ssid=$HIDDEN" "ap_isolate=0"
+    printf '%s\n' "wpa=2" "wpa_passphrase=$PASS" "wpa_key_mgmt=WPA-PSK" "wpa_pairwise=CCMP" "rsn_pairwise=CCMP"
+    if [ "$BAND5" = 1 ]; then
+      printf '%s\n' "hw_mode=a" "channel=$G_CH" "ieee80211n=1" "wmm_enabled=1" "ieee80211ac=1" "vht_oper_chwidth=$G_W"
+      [ -n "$G_HT" ] && printf '%s\n' "ht_capab=$G_HT"
+      [ "$G_W" = 1 ] && printf '%s\n' "vht_oper_centr_freq_seg0_idx=$G_CEN"
+    else
+      printf '%s\n' "hw_mode=g" "channel=$ch"
+      if [ "$n" = 1 ]; then
+        printf '%s\n' "ieee80211n=1" "wmm_enabled=1"
+        if [ "$HTX" = 1 ]; then
+          printf '%s\n' "ht_capab=${ht}[LDPC][SHORT-GI-20][SHORT-GI-40][TX-STBC][RX-STBC1]" "dtim_period=1"
+          [ "$HE" = 1 ] && printf '%s\n' "ieee80211ax=1" "he_oper_chwidth=0"
+        else
+          [ -n "$ht" ] && printf '%s\n' "ht_capab=$ht"
+        fi
+      fi
+    fi
+  } > "$RUN/hostapd.conf"
+  chmod 600 "$RUN/hostapd.conf"
+  {
+    printf '%s\n' "listen-address=$GW" "bind-dynamic" "dhcp-range=192.168.12.2,192.168.12.254,255.255.255.0,24h"
+    printf '%s\n' "dhcp-option-force=option:router,$GW" "dhcp-option-force=option:dns-server,$GW" "no-hosts"
+    [ -n "$mtu" ] && printf '%s\n' "dhcp-option-force=option:mtu,$mtu"
+  } > "$RUN/dnsmasq.conf"
+  if opt_on wide; then : > "$RUN/wide"; fi
+  echo "$dev" > "$RUN/dev"
+  [ "$BAND5" = 1 ] && : > "$RUN/go5"
+  return 0
+}
+
+variant_spec() {
+  BAND5=0
+  HTX=0
+  HE=0
+  case "$1" in
+    1) VM=incr; VN=1; VH=none; HTX=1 ;;
+    2) VM=incr; VN=1; VH=auto; HTX=1 ;;
+    3) VM=alt; VN=1; VH=none ;;
+    4) VM=incr; VN=0; VH=none ;;
+    5) VM=alt; VN=0; VH=none ;;
+    6) VM=incr; VN=1; VH=none; BAND5=1 ;;
+    7) VM=incr; VN=1; VH=auto; HTX=1; HE=1 ;;
+  esac
+}
+
+try_variant() {
+  local v=$1 ht= err i st
+  variant_spec "$v"
+  stop_ap
+  freq=$(wfreq "$dev")
+  if [ -z "$freq" ]; then STEP="wifi"; WHY="Wi-Fi link lost"; return 1; fi
+  if [ "$BAND5" = 1 ]; then
+    pick5 || { STEP="channel"; WHY="no usable 5 GHz channel"; return 1; }
+    ch=$G_CH
+  else
+    if [ "$freq" -gt 2500 ]; then STEP="wifi"; WHY="Wi-Fi is not on 2.4 GHz"; return 1; fi
+    ch=$(( (freq - 2407) / 5 ))
+    [ "$VH" = auto ] && ht=$(sta_ht)
+  fi
+  make_iface "$VM" || return 1
+  write_conf "$VN" "$ht"
+  err=$(fw -I "$dev" 2>&1) || { STEP="firewall"; WHY=$err; return 1; }
+  echo 1 > "/proc/sys/net/ipv4/conf/$dev/forwarding"
+  echo 1 > /proc/sys/net/ipv4/ip_forward
+  systemd-run --quiet --unit=hotspot-dns --collect --property=KillMode=mixed --property=TimeoutStopSec=10 $LIB/run dnsmasq >/dev/null 2>&1
+  sleep 1
+  if ! systemctl is-active --quiet hotspot-dns.service; then
+    STEP="dnsmasq"; WHY=$(journalctl -u hotspot-dns.service -n 4 --no-pager -o cat 2>/dev/null | tr '\n' ' ')
+    return 1
+  fi
+  systemd-run --quiet --unit=hotspot-ap --collect --property=KillMode=mixed --property=TimeoutStopSec=15 $LIB/run hostapd >/dev/null 2>&1
+  st=
+  for i in $(seq 1 20); do
+    systemctl is-active --quiet hotspot-ap.service || break
+    st=$(acl status 2>/dev/null | sed -n 's/^state=//p')
+    [ "$st" = ENABLED ] && return 0
+    sleep 1
+  done
+  STEP="hostapd"
+  WHY=$(journalctl -u hotspot-ap.service -n 5 --no-pager -o cat 2>/dev/null | tr '\n' ' ')
+  [ -n "$st" ] && WHY="state $st. $WHY"
+  return 1
+}
+
+nohost() {
+  iw phy 2>/dev/null | awk -v f="$1" '$1=="*" && int($2)==f && $3=="MHz" && /disabled|no IR/ {bad=1} END{exit !bad}'
+}
+
+start_ap() {
+  local order v first m summary= ok=
+  log "start requested: cmd=$CMD reason=${AP_REASON:-user}"
+  dev=$(wdev)
+  [ -n "$dev" ] || { echo "No Wi-Fi interface found"; exit 1; }
+  freq=$(wfreq "$dev")
+  [ -n "$freq" ] || { echo "Wi-Fi is not connected"; exit 1; }
+  [ "$freq" -le 2500 ] || [ -e "$FLAG5" ] || { echo "Wi-Fi is on 5 GHz, hotspot needs 2.4 GHz"; exit 1; }
+  if [ "$freq" -le 2500 ] && nohost "$freq"; then
+    echo 1 > "$WANT"
+    : > "$RESUME"
+    echo "This card cannot host on the current Wi-Fi channel. The hotspot starts when the laptop is on one it can."
+    exit 1
+  fi
+  if [ "$freq" -le 2500 ]; then
+    pin
+    freq=$(wfreq "$dev")
+    [ -n "$freq" ] || { unpin; echo "Wi-Fi is not connected"; exit 1; }
+  fi
+  order="1 2 3 4 5"
+  [ -x "$LIB/hostapd" ] && order="2 1 3 4 5"
+  [ -e "$FLAG5" ] && order="6 $order"
+  first=$(cat "$VARIANT_FILE" 2>/dev/null)
+  case " $order " in *" $first "*) order="$first ${order/$first/}" ;; esac
+  if he_ok; then order="7 $order"; else order=${order/#7 /}; fi
+  for v in $order; do
+    if try_variant "$v"; then ok=1; break; fi
+    log "variant $v failed at $STEP: $WHY"
+    if [ "$v" = 6 ]; then
+      rm -f "$FLAG5"
+      echo "$STEP: ${WHY:0:200}" > "$ERR5"
+    fi
+    summary="$summary [$v $STEP: ${WHY:0:90}]"
+  done
+  if [ -z "$ok" ]; then log "start failed:$summary"; stop_ap; unpin; echo "Failed to start:$summary"; exit 1; fi
+  echo "$v" > "$VARIANT_FILE"
+  rm -f "$RESUME"
+  sleep 1
+  while read -r m; do
+    [ -n "$m" ] && acl deny_acl ADD_MAC "$m" >/dev/null
+  done < "$BLOCK"
+  log "started on channel $ch with variant $v, $(iw dev ap0 info 2>/dev/null | grep -o 'width: [0-9]* MHz' | head -1)"
+  if ! opt_on ttl; then
+    echo "Running on channel $ch."
+  elif ttl_on 2>/dev/null; then
+    echo "Running on channel $ch. Sharing is hidden from the router (TTL 64)."
+  else
+    log "TTL rule failed"
+    echo "Running on channel $ch. Could not set the TTL rule."
+  fi
+}
+
+CMD=$1
+[ "$1" = report ] && exec "$LIB/report"
+
+case "$1" in start|stop|restart-nm|ensure|drop|pause|yield|release) exec 9>/run/hotspot.lock; flock 9 ;; esac
+
+case "$1" in
+  start) start_ap; echo 1 > "$WANT" ;;
+  ensure) if wanted && [ -z "$(sys_ap)" ]; then start_ap; fi ;;
+  drop) if ! wanted && ap_up; then stop_ap; unpin; rm -f "$RESUME"; fi ;;
+  release)
+    if ap_up; then stop_ap; if wanted; then : > "$RESUME"; fi; fi
+    unpin
+    ;;
+  pause)
+    d=$(wdev)
+    if [ "$(nmcli radio wifi)" = disabled ] || [ -z "$(wfreq "$d")" ]; then stop_ap; fi
+    ;;
+  yield) if [ -n "$(sys_ap)" ]; then echo 0 > "$WANT"; stop_ap; unpin; rm -f "$RESUME"; fi ;;
+  opt)
+    python3 - "$2" "$3" <<'PY'
+import json, sys
+p = "/etc/ap-routr/keeper.json"
+d = json.load(open(p))
+if sys.argv[1] in ("auto", "keep", "wifi", "roam", "nm", "wide", "ttl", "update"):
+    d[sys.argv[1]] = sys.argv[2] == "1"
+json.dump(d, open(p, "w"))
+PY
+    ;;
+  stop)
+    echo 0 > "$WANT"
+    stop_ap
+    unpin
+    rm -f "$RESUME"
+    stop_sys
+    if ap_up || [ -n "$(sys_ap)" ]; then echo "Failed to stop"; exit 1; fi
+    echo "Stopped"
+    ;;
+  init) ;;
+  get) echo "$SSID"; echo "$PASS"; echo "$HIDDEN" ;;
+  leases) cat "$RUN/dnsmasq.leases" 2>/dev/null ;;
+  kick)
+    mac=$(echo "$2" | tr 'A-F' 'a-f')
+    valid_mac "$mac" || { echo "Bad address"; exit 1; }
+    acl deauthenticate "$mac" >/dev/null
+    echo "Disconnected $mac"
+    ;;
+  block)
+    mac=$(echo "$2" | tr 'A-F' 'a-f')
+    valid_mac "$mac" || { echo "Bad address"; exit 1; }
+    grep -qix "$mac" "$BLOCK" || echo "$mac" >> "$BLOCK"
+    acl deny_acl ADD_MAC "$mac" >/dev/null
+    acl deauthenticate "$mac" >/dev/null
+    echo "Blocked $mac"
+    ;;
+  unblock)
+    mac=$(echo "$2" | tr 'A-F' 'a-f')
+    valid_mac "$mac" || { echo "Bad address"; exit 1; }
+    sed -i "/^$mac$/d" "$BLOCK"
+    acl deny_acl DEL_MAC "$mac" >/dev/null
+    echo "Unblocked $mac"
+    ;;
+  set)
+    n=$(printf %s "$2" | wc -c)
+    p=${#3}
+    if [ "$n" -lt 1 ] || [ "$n" -gt 32 ]; then echo "Name must be 1-32 bytes"; exit 1; fi
+    if [ "$p" -lt 8 ] || [ "$p" -gt 63 ]; then echo "Password must be 8-63 characters"; exit 1; fi
+    case "$4" in 1) HIDDEN=1 ;; *) HIDDEN=0 ;; esac
+    SSID=$2
+    PASS=$3
+    save_conf
+    echo "Saved"
+    ;;
+  restart-nm)
+    stop_ap
+    unpin
+    systemctl restart NetworkManager
+    nm-online -q -t 45
+    for i in $(seq 1 20); do
+      d=$(wdev)
+      if [ -n "$d" ] && [ -n "$(wfreq "$d")" ]; then break; fi
+      sleep 1
+    done
+    d=$(wdev)
+    if [ -n "$d" ] && [ -n "$(wfreq "$d")" ]; then
+      echo "NetworkManager restarted, Wi-Fi connected"
+    else
+      echo "NetworkManager restarted, Wi-Fi not connected yet"
+    fi
+    ;;
+  *) echo "Unknown command"; exit 1 ;;
+esac

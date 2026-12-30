@@ -1,0 +1,11 @@
+[Unit]
+Description=Wi-Fi login page catcher
+After=NetworkManager.service
+
+[Service]
+ExecStart=/usr/lib/ap-routr/portal
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

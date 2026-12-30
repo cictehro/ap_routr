@@ -1,0 +1,51 @@
+#!/bin/bash
+[ "$EUID" -eq 0 ] || exec sudo "$0" "$@"
+[ -e /usr/local/bin/hotspot-helper ] || { echo "No old manual install found"; exit 0; }
+U=${SUDO_USER:?Run this with sudo from your own account}
+H=$(getent passwd "$U" | cut -d: -f6)
+KEEP=/var/backups/ap-routr-old-$(date +%Y%m%d-%H%M%S)
+mkdir -p "$KEEP" /etc/ap-routr
+chmod 700 "$KEEP"
+
+/usr/local/bin/hotspot-helper release >/dev/null 2>&1
+systemctl disable --now hotspot-keeper hotspot-portal hotspot-ttl-in >/dev/null 2>&1
+nft delete table ip hotspot_ttl_in >/dev/null 2>&1
+
+copy() { [ -e "$1" ] && cp "$1" "$2"; }
+copy /etc/hotspot-control.conf /etc/ap-routr/control.conf
+copy /etc/hotspot-control.blocked /etc/ap-routr/blocked
+copy /etc/hotspot-control.variant /etc/ap-routr/variant
+copy /etc/hotspot-control.5ghz /etc/ap-routr/5ghz
+copy /etc/hotspot-keeper.want /etc/ap-routr/want
+python3 - <<'PY'
+import json
+try:
+    old = json.load(open("/etc/hotspot-keeper.json"))
+except (OSError, ValueError):
+    old = {}
+new = {"auto": True, "keep": True, "wifi": True, "roam": True, "nm": True, "update": True}
+new.update(old)
+new.update(wide=True, ttl=True)
+json.dump(new, open("/etc/ap-routr/keeper.json", "w"))
+PY
+chmod 644 /etc/ap-routr/keeper.json
+[ -e /etc/ap-routr/control.conf ] && chmod 600 /etc/ap-routr/control.conf
+
+for f in /usr/local/bin/hotspot-* /usr/local/sbin/hotspot /etc/hotspot-* \
+  /etc/systemd/system/hotspot-* /etc/sudoers.d/hotspot-* /etc/polkit-1/rules.d/49-hotspot.rules \
+  /etc/NetworkManager/dispatcher.d/pre-down.d/50-hotspot /etc/NetworkManager/conf.d/91-hotspot-ap0.conf \
+  /etc/NetworkManager/conf.d/wgexpressvpn.conf /etc/NetworkManager/conf.d/wifi-powersave.conf \
+  "$H/.local/bin/hotspot-control" "$H/.local/share/applications/local.hotspot.control.desktop" \
+  "$H/.local/share/hotspot-control" "$H/.local/share/gnome-shell/extensions/hotspot@local"; do
+  [ -e "$f" ] && cp -a --parents "$f" "$KEEP" && rm -rf "$f"
+done
+
+if command -v semanage >/dev/null; then
+  semanage permissive -d hostapd_t >/dev/null 2>&1
+  semanage permissive -d dnsmasq_t >/dev/null 2>&1
+fi
+systemctl daemon-reload
+systemctl reload NetworkManager
+/usr/lib/ap-routr/helper init
+systemctl enable --now hotspot-keeper hotspot-portal ap-routr-update.timer
+echo "Moved. The old files are in $KEEP. Log out and back in to reload the top-bar menu."

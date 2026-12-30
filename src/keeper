@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+import json, os, re, subprocess, time
+
+CONF, WANT = "/etc/ap-routr/keeper.json", "/etc/ap-routr/want"
+HELPER = "/usr/lib/ap-routr/helper"
+LOG = "/var/log/ap-routr.log"
+PIN, RESUME = "/run/hotspot-pin", "/run/hotspot-resume"
+ENV = dict(os.environ, LC_ALL="C.UTF-8")
+
+def run(*c, t=60):
+    try:
+        r = subprocess.run(c, capture_output=True, text=True, timeout=t, env=ENV)
+        return r.returncode, r.stdout
+    except Exception:
+        return 1, ""
+
+def log(text):
+    try:
+        if os.path.exists(LOG) and os.path.getsize(LOG) > 2_000_000:
+            os.replace(LOG, LOG + ".1")
+        with open(LOG, "a") as f:
+            f.write(f"{time.strftime('%F %T')} keeper {text}\n")
+    except OSError:
+        pass
+
+def helper(cmd, reason, t=60):
+    log(f"{cmd}: {reason}")
+    try:
+        r = subprocess.run((HELPER, cmd), capture_output=True, text=True, timeout=t, env=dict(ENV, AP_REASON=reason))
+    except Exception as e:
+        log(f"{cmd} error: {e}")
+        return 1
+    if r.returncode:
+        log(f"{cmd} failed ({r.returncode}): {(r.stdout + r.stderr).strip()[:500]}")
+    return r.returncode
+
+def device():
+    return next((d for d in re.findall(r"Interface (\S+)", run("iw", "dev")[1]) if not d.startswith(("ap", "p2p"))), None)
+
+def freq(d):
+    m = re.search(r"freq: (\d+)", run("iw", "dev", d, "link")[1])
+    return int(m.group(1)) if m else 0
+
+def scan():
+    out = run("nmcli", "-t", "-f", "IN-USE,FREQ,SIGNAL,BSSID,SSID", "device", "wifi", "list", "--rescan", "yes")[1]
+    res = []
+    for line in out.splitlines():
+        p = [x.replace("\\:", ":") for x in re.split(r"(?<!\\):", line)]
+        if len(p) >= 5:
+            res.append((p[0] == "*", int(p[1].split()[0]), int(p[2]), p[3], p[4]))
+    return res
+
+def hostable(f):
+    for line in run("iw", "phy")[1].splitlines():
+        m = re.match(r"\s*\* (\d+)(?:\.\d+)? MHz", line)
+        if m and int(m.group(1)) == f and re.search("disabled|no IR", line):
+            return False
+    return True
+
+def better(d, margin):
+    aps = scan()
+    cur = next((a for a in aps if a[0]), None)
+    if not cur:
+        return
+    same = [a for a in aps if a[4] == cur[4] and a[1] < 2500 and not a[0] and hostable(a[1])]
+    best = max(same, key=lambda a: a[2], default=None)
+    stuck = cur[1] < 2500 and not hostable(cur[1])
+    if stuck:
+        if not wanted():
+            return
+        helper("release", f"card cannot host on {cur[1]} MHz")
+        if best and best[2] < 30:
+            best = None
+    if best and (stuck or cur[1] > 2500 or best[2] >= cur[2] + margin):
+        uuid = run("nmcli", "-g", "GENERAL.CON-UUID", "device", "show", d)[1].strip()
+        if not stuck:
+            helper("release", f"roaming from {cur[1]} MHz signal {cur[2]} to {best[1]} MHz signal {best[2]}")
+        run("nmcli", "connection", "up", "uuid", uuid, "ifname", d, "ap", best[3])
+
+def field(line):
+    return line.replace("\\:", ":").replace("\\\\", "\\")
+
+def system_ap():
+    for line in run("nmcli", "-t", "-f", "UUID,TYPE", "connection", "show", "--active")[1].splitlines():
+        uuid, _, kind = line.partition(":")
+        if kind == "802-11-wireless" and run("nmcli", "-g", "802-11-wireless.mode", "connection", "show", "uuid", uuid)[1].strip() == "ap":
+            return True
+    return False
+
+def candidates():
+    seen = {}
+    for a in scan():
+        seen[a[4]] = max(a[2], seen.get(a[4], 0))
+    found = []
+    for line in run("nmcli", "-t", "-f", "UUID,TYPE", "connection", "show")[1].splitlines():
+        uuid, _, kind = line.partition(":")
+        if kind != "802-11-wireless":
+            continue
+        p = run("nmcli", "-g", "802-11-wireless.mode,802-11-wireless.ssid,802-11-wireless.hidden,connection.autoconnect,connection.autoconnect-priority", "connection", "show", "uuid", uuid)[1].splitlines()
+        if len(p) < 5 or p[0] == "ap" or p[3] != "yes":
+            continue
+        ssid = field(p[1])
+        if ssid in seen or p[2] == "yes":
+            found.append((int(p[4] or 0), seen.get(ssid, 0), uuid))
+    return [c[2] for c in sorted(found, reverse=True)]
+
+def radio_on():
+    return run("nmcli", "radio", "wifi")[1].strip() != "disabled"
+
+def may_connect(d):
+    return run("nmcli", "-g", "GENERAL.AUTOCONNECT", "device", "show", d)[1].strip() != "no"
+
+def ap_exists():
+    return os.path.exists("/sys/class/net/ap0")
+
+def wanted():
+    try:
+        return open(WANT).read().strip() == "1"
+    except OSError:
+        return False
+
+def settled():
+    try:
+        return time.time() - os.path.getmtime(RESUME) >= 8
+    except OSError:
+        return True
+
+def sysctl(name):
+    try:
+        with open("/proc/sys/" + name.replace(".", "/")) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+trusted = [None, 0]
+
+def tune(d):
+    index = None
+    try:
+        with open("/sys/class/net/ap0/ifindex") as f:
+            index = f.read()
+    except OSError:
+        pass
+    now = time.monotonic()
+    if index == trusted[0] and now - trusted[1] < 60:
+        return
+    trusted[0], trusted[1] = index, now
+    if "on" in run("iw", "dev", d, "get", "power_save")[1].split():
+        run("iw", "dev", d, "set", "power_save", "off")
+    if sysctl("net.ipv4.tcp_congestion_control") != "bbr":
+        run("sysctl", "-w", "net.core.default_qdisc=fq", "net.ipv4.tcp_congestion_control=bbr")
+    if index and run("firewall-cmd", "--zone=trusted", "--query-interface=ap0")[0]:
+        run("firewall-cmd", "--zone=trusted", "--change-interface=ap0")
+
+def problem(f):
+    info = run("iw", "dev", "ap0", "info")[1]
+    m = re.search(r"channel \d+ \((\d+) MHz", info)
+    if not os.path.exists("/sys/class/net/ap0"):
+        return "ap0 missing"
+    if not m:
+        return "ap0 has no channel"
+    if run("pgrep", "-x", "hostapd")[0] != 0:
+        return "hostapd not running"
+    if not os.path.exists("/run/hotspot-ap/go5") and int(m.group(1)) != f:
+        return f"ap0 on {m.group(1)} MHz but Wi-Fi on {f} MHz"
+    return ""
+
+def main():
+    log("started")
+    cfg = json.load(open(CONF))
+    if not os.path.exists("/run/hotspot-keeper.booted"):
+        open(WANT, "w").write("1" if cfg["auto"] else "0")
+        open("/run/hotspot-keeper.booted", "w").close()
+    failed = turn = 0
+    paused = False
+    lost = None
+    roamed = restarted = time.monotonic()
+    tried = steered = 0
+    while True:
+        time.sleep(5)
+        cfg = json.load(open(CONF))
+        d = device()
+        if not d:
+            continue
+        tune(d)
+        if system_ap():
+            if wanted() or ap_exists():
+                helper("yield", "a system hotspot is active")
+            paused, lost, failed = False, None, 0
+            continue
+        if not wanted():
+            paused = False
+            if ap_exists():
+                helper("drop", "hotspot not wanted")
+        if not radio_on():
+            if ap_exists():
+                helper("pause", "Wi-Fi radio is off")
+                paused = wanted()
+            lost, failed = None, 0
+            continue
+        f, now = freq(d), time.monotonic()
+        if not f:
+            if not lost:
+                log(f"Wi-Fi link lost on {d}: {run('iw', 'dev', d, 'link')[1].strip()[:200]}")
+            lost = lost or now
+            if (ap_exists() or os.path.exists(PIN)) and now - lost >= 10:
+                helper("pause", f"no Wi-Fi link for {int(now - lost)}s")
+                paused = wanted()
+            if not (cfg["wifi"] and may_connect(d)):
+                continue
+            found = []
+            if now - lost >= 10 and now - tried >= 30:
+                tried = now
+                found = candidates()
+                if found:
+                    code = run("nmcli", "--wait", "30", "connection", "up", "uuid", found[turn % len(found)], "ifname", d)[0]
+                    log(f"reconnect attempt {turn + 1}: exit {code}")
+                    turn += 1
+            if cfg["nm"] and found and now - lost >= 120 and now - restarted > 900 and not freq(d):
+                helper("restart-nm", "no Wi-Fi for 2 minutes", t=180)
+                restarted, lost = now, None
+            continue
+        if lost:
+            log(f"Wi-Fi link back on {f} MHz after {int(now - lost)}s")
+        lost = None
+        if cfg["roam"] and now - roamed > 600:
+            better(d, 8)
+            roamed = now
+        elif wanted() and (f > 2500 or not hostable(f)) and now - steered >= (30 if f > 2500 else 300):
+            better(d, 0)
+            steered = now
+        f = freq(d)
+        if (cfg["keep"] or paused or os.path.exists(RESUME)) and 0 < f < 2500 and hostable(f) and wanted() and settled() and (why := problem(f)):
+            if helper("ensure", why, t=180) == 0:
+                failed, paused = 0, False
+            else:
+                failed += 1
+        else:
+            failed = 0
+            if not problem(f):
+                paused = False
+        if cfg["nm"] and failed >= 3 and now - restarted > 900:
+            helper("restart-nm", "hotspot failed to start 3 times", t=180)
+            restarted, failed = now, 0
+
+main()

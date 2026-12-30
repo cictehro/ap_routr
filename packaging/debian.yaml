@@ -1,0 +1,154 @@
+name: ap-routr
+arch: amd64
+version: ${VERSION}
+maintainer: cictehro <145049253+cictehro@users.noreply.github.com>
+description: Wi-Fi hotspot that shares the Wi-Fi connection you are already on
+homepage: https://github.com/cictehro/ap_routr
+depends:
+  - hostapd
+  - dnsmasq-base
+  - iw
+  - iptables
+  - nftables
+  - network-manager
+  - python3
+  - python3-gi
+  - gir1.2-gtk-4.0
+  - gir1.2-adw-1
+  - gir1.2-webkit-6.0
+  - libnl-3-200
+  - libnl-genl-3-200
+  - qrencode
+  - curl
+  - polkitd
+  - pkexec
+  - util-linux
+  - procps
+contents:
+  - src: src/helper
+    dst: /usr/lib/ap-routr/helper
+    file_info:
+      mode: 0755
+  - src: src/keeper
+    dst: /usr/lib/ap-routr/keeper
+    file_info:
+      mode: 0755
+  - src: src/portal
+    dst: /usr/lib/ap-routr/portal
+    file_info:
+      mode: 0755
+  - src: src/portal-window
+    dst: /usr/lib/ap-routr/portal-window
+    file_info:
+      mode: 0755
+  - src: src/portal-show
+    dst: /usr/lib/ap-routr/portal-show
+    file_info:
+      mode: 0755
+  - src: src/run
+    dst: /usr/lib/ap-routr/run
+    file_info:
+      mode: 0755
+  - src: src/report
+    dst: /usr/lib/ap-routr/report
+    file_info:
+      mode: 0755
+  - src: src/migrate
+    dst: /usr/lib/ap-routr/migrate
+    file_info:
+      mode: 0755
+  - src: install.sh
+    dst: /usr/lib/ap-routr/update
+    file_info:
+      mode: 0755
+  - src: build/hostapd
+    dst: /usr/lib/ap-routr/hostapd
+    file_info:
+      mode: 0755
+  - src: src/app
+    dst: /usr/bin/ap-routr
+    file_info:
+      mode: 0755
+  - src: VERSION
+    dst: /usr/lib/ap-routr/VERSION
+    file_info:
+      mode: 0644
+  - src: data/ttl-in.nft
+    dst: /usr/lib/ap-routr/ttl-in.nft
+    file_info:
+      mode: 0644
+  - src: data/ap-routr.cil
+    dst: /usr/lib/ap-routr/ap-routr.cil
+    file_info:
+      mode: 0644
+  - src: data/local.hotspot.control.desktop
+    dst: /usr/share/applications/local.hotspot.control.desktop
+    file_info:
+      mode: 0644
+  - src: data/ap-routr.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/ap-routr.svg
+    file_info:
+      mode: 0644
+  - src: extension/local-hotspot-symbolic.svg
+    dst: /usr/share/icons/hicolor/symbolic/apps/local-hotspot-symbolic.svg
+    file_info:
+      mode: 0644
+  - src: extension/local-hotspot-off-symbolic.svg
+    dst: /usr/share/icons/hicolor/symbolic/apps/local-hotspot-off-symbolic.svg
+    file_info:
+      mode: 0644
+  - src: data/49-ap-routr.rules
+    dst: /usr/share/polkit-1/rules.d/49-ap-routr.rules
+    file_info:
+      mode: 0644
+  - src: data/dispatcher
+    dst: /usr/lib/NetworkManager/dispatcher.d/pre-down.d/50-ap-routr
+    file_info:
+      mode: 0755
+  - src: data/91-ap-routr.conf
+    dst: /usr/lib/NetworkManager/conf.d/91-ap-routr.conf
+    file_info:
+      mode: 0644
+  - src: data/wgexpressvpn.conf
+    dst: /usr/lib/NetworkManager/conf.d/91-ap-routr-vpn.conf
+    file_info:
+      mode: 0644
+  - src: data/wifi-powersave.conf
+    dst: /usr/lib/NetworkManager/conf.d/91-ap-routr-powersave.conf
+    file_info:
+      mode: 0644
+  - src: data/hotspot-keeper.service
+    dst: /usr/lib/systemd/system/hotspot-keeper.service
+    file_info:
+      mode: 0644
+  - src: data/hotspot-portal.service
+    dst: /usr/lib/systemd/system/hotspot-portal.service
+    file_info:
+      mode: 0644
+  - src: data/ap-routr-update.service
+    dst: /usr/lib/systemd/system/ap-routr-update.service
+    file_info:
+      mode: 0644
+  - src: data/ap-routr-update.timer
+    dst: /usr/lib/systemd/system/ap-routr-update.timer
+    file_info:
+      mode: 0644
+  - src: extension/extension.js
+    dst: /usr/share/gnome-shell/extensions/hotspot@local/extension.js
+    file_info:
+      mode: 0644
+  - src: extension/metadata.json
+    dst: /usr/share/gnome-shell/extensions/hotspot@local/metadata.json
+    file_info:
+      mode: 0644
+  - src: extension/local-hotspot-symbolic.svg
+    dst: /usr/share/gnome-shell/extensions/hotspot@local/local-hotspot-symbolic.svg
+    file_info:
+      mode: 0644
+  - src: extension/local-hotspot-off-symbolic.svg
+    dst: /usr/share/gnome-shell/extensions/hotspot@local/local-hotspot-off-symbolic.svg
+    file_info:
+      mode: 0644
+scripts:
+  postinstall: packaging/postinstall.sh
+  preremove: packaging/preremove.sh

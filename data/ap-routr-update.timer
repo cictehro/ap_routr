@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily hotspot update check
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1d
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

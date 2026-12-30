@@ -1,0 +1,6 @@
+#!/bin/bash
+[ "$2" = pre-down ] || exit 0
+[ -e /run/hotspot-pin ] && [ ! -e /run/hotspot-pinning ] || exit 0
+case "$1" in ap*|p2p*) exit 0 ;; esac
+[ "$(nmcli -g GENERAL.TYPE device show "$1" 2>/dev/null)" = wifi ] || exit 0
+timeout 20 env AP_REASON=network-switch /usr/lib/ap-routr/helper release

@@ -1,0 +1,8 @@
+#!/bin/bash
+case "$1" in
+  hostapd) H=/usr/lib/ap-routr/hostapd; [ -x "$H" ] || H=$(command -v hostapd)
+    [ -e /run/hotspot-ap/wide ] && export AP_ROUTR_WIDE=1
+    exec "$H" /run/hotspot-ap/hostapd.conf ;;
+  dnsmasq) exec dnsmasq -k -C /run/hotspot-ap/dnsmasq.conf -l /run/hotspot-ap/dnsmasq.leases -p 5353 ;;
+  *) exit 2 ;;
+esac

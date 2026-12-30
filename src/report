@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+import ipaddress, os, re, shlex, subprocess, time
+
+ENV = dict(os.environ, LC_ALL="C.UTF-8")
+UNITS = "hotspot-keeper hotspot-portal hotspot-ap hotspot-dns"
+
+def sh(command):
+    try:
+        r = subprocess.run(["bash", "-c", command], capture_output=True, text=True, errors="replace", timeout=25, env=ENV)
+        return (r.stdout + r.stderr).strip()
+    except Exception as e:
+        return str(e)
+
+SECTIONS = (
+    ("App", "cat /usr/lib/ap-routr/VERSION; /usr/lib/ap-routr/hostapd -v 2>&1 | head -1; cat /etc/ap-routr/keeper.json; echo; echo wanted=$(cat /etc/ap-routr/want) variant=$(cat /etc/ap-routr/variant 2>/dev/null)"),
+    ("Device", "cd /sys/class/dmi/id 2>/dev/null && cat sys_vendor product_name product_version board_name bios_version bios_date; grep -m1 'model name' /proc/cpuinfo; nproc; free -h; df -h /"),
+    ("System", "cat /etc/os-release; uname -rm; uptime; echo $(gnome-shell --version 2>/dev/null); getenforce 2>/dev/null"),
+    ("Wi-Fi hardware", "lspci -nnk 2>/dev/null | grep -A3 -i 'network\\|wireless'; lsusb 2>/dev/null | grep -i 'wireless\\|wlan\\|802.11'; dmesg 2>/dev/null | grep -i 'firmware\\|wlan\\|wifi\\|iwl\\|ath\\|rtw\\|brcm' | tail -60"),
+    ("Wi-Fi state", "iw dev; iw reg get; for d in $(iw dev | awk '$1==\"Interface\"{print $2}'); do echo == $d; iw dev $d link; iw dev $d get power_save; iw dev $d station dump; done"),
+    ("Wi-Fi capabilities", "iw phy"),
+    ("Network", "nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device; ip -br addr; ip rule; ip route show table all | head -60; sysctl net.ipv4.ip_forward net.ipv4.tcp_congestion_control"),
+    ("Firewall", "iptables -S | head -80; iptables -t nat -S | head -60; nft list table ip hotspot_ttl; nft list table inet hotspot_ttl_in; firewall-cmd --get-active-zones"),
+    ("Services", f"systemctl status --no-pager -n 0 {UNITS}; ps -C hostapd,dnsmasq -o pid,pcpu,rss,etime,args; for u in {UNITS}; do echo $u; systemctl show $u -p CPUUsageNSec -p MemoryCurrent -p NRestarts -p ActiveEnterTimestamp; done"),
+    ("Hotspot config", "cat /run/hotspot-ap/hostapd.conf /run/hotspot-ap/dnsmasq.conf"),
+    ("Event log", "cat /var/log/ap-routr.log.1 /var/log/ap-routr.log 2>/dev/null | tail -500"),
+    ("Service journal", "journalctl --no-pager -b -n 600 " + " ".join(f"-u {u}" for u in UNITS.split())),
+    ("Wi-Fi journal", "journalctl --no-pager -b -n 400 -u NetworkManager -u wpa_supplicant"),
+    ("Security denials", "journalctl --no-pager -b -k | grep -i 'avc:\\|apparmor=\"DENIED\"' | tail -40; ausearch -m avc -ts recent 2>/dev/null | tail -40"),
+)
+
+def secrets():
+    words = {}
+    try:
+        for line in open("/etc/ap-routr/control.conf"):
+            key, _, raw = line.rstrip("\n").partition("=")
+            if key in ("SSID", "PASS"):
+                value = (shlex.split(raw) or [""])[0]
+                if value.startswith("$"):
+                    value = value[1:]
+                if len(value) > 2:
+                    words[value] = "<password>" if key == "PASS" else "<hotspot-name>"
+    except (OSError, ValueError):
+        pass
+    names = set()
+    for line in sh("nmcli -t -f NAME connection show; nmcli -t -f SSID device wifi list --rescan no").splitlines():
+        names.add(line.replace("\\:", ":"))
+    for i, name in enumerate(sorted(n for n in names if len(n) > 2 and n != "lo"), 1):
+        words.setdefault(name, f"<network-{i}>")
+    for i, name in enumerate(sorted(n for n in os.listdir("/home") if len(n) > 2), 1):
+        words.setdefault(f"/home/{name}", f"/home/<user{i}>")
+        words.setdefault(name, f"<user{i}>")
+    return words
+
+def public(match):
+    try:
+        address = ipaddress.ip_address(match.group(0))
+    except ValueError:
+        return match.group(0)
+    return "<public-ip>" if address.is_global else match.group(0)
+
+def clean(text, words):
+    text = re.sub(r"(?m)^(wpa_passphrase|ssid2)=.*$", r"\1=<hidden>", text)
+    for word in sorted(words, key=len, reverse=True):
+        text = re.sub(rf"(?<![\w-]){re.escape(word)}(?![\w-])", lambda _: words[word], text)
+    text = re.sub(r"\b([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){2}):[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){2}\b", r"\1:xx:xx:xx", text)
+    text = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", public, text)
+    return re.sub(r"(?<![\w:])(?=[0-9a-fA-F:]*::|(?:[0-9a-fA-F]{1,4}:){7})[0-9a-fA-F:]{6,39}(?![\w:])", public, text)
+
+words = secrets()
+parts = [f"ap-routr debugging report, {time.strftime('%F %T %Z')}"]
+for title, command in SECTIONS:
+    parts.append(f"\n=== {title} ===\n{sh(command)}")
+print(clean("\n".join(parts), words)[-200000:])
