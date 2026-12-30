@@ -467,6 +467,9 @@ start_ap() {
 CMD=$1
 [ "$1" = report ] && exec "$LIB/report"
 
+UNITS="hotspot-keeper hotspot-portal ap-routr-update.timer"
+CLOSED=$ETC/closed
+
 case "$1" in start|stop|restart-nm|ensure|drop|pause|yield|release) exec 9>/run/hotspot.lock; flock 9 ;; esac
 
 case "$1" in
@@ -503,6 +506,34 @@ PY
     echo "Stopped"
     ;;
   init) ;;
+  quit)
+    [ -e "$CLOSED" ] || { cat "$WANT" 2>/dev/null || echo 0; } > "$CLOSED"
+    chmod 644 "$CLOSED"
+    systemctl stop $UNITS
+    exec 9>/run/hotspot.lock
+    flock 9
+    echo 0 > "$WANT"
+    stop_ap
+    unpin
+    rm -f "$RESUME" /run/hotspot-portal-status
+    if [ -e /run/hotspot-radio ]; then nmcli radio wifi off >/dev/null 2>&1; rm -f /run/hotspot-radio; fi
+    pkill -f '^(/usr/bin/)?python3 /usr/bin/ap-routr$'
+    log "app closed"
+    ;;
+  resume)
+    [ -e "$CLOSED" ] || exit 0
+    prev=$(cat "$CLOSED")
+    rm -f "$CLOSED"
+    echo "${prev:-0}" > "$WANT"
+    : > /run/hotspot-keeper.booted
+    log "app opened again"
+    systemctl start $UNITS
+    if [ "$prev" = 1 ]; then
+      exec 9>/run/hotspot.lock
+      flock 9
+      ap_up || { CMD=start; start_ap; }
+    fi
+    ;;
   get) echo "$SSID"; echo "$PASS"; echo "$HIDDEN" ;;
   leases) cat "$RUN/dnsmasq.leases" 2>/dev/null ;;
   kick)

@@ -1,4 +1,5 @@
 [Unit]
+ConditionPathExists=!/etc/ap-routr/closed
 Description=Daily hotspot update check
 
 [Timer]

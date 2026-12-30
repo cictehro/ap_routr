@@ -1,4 +1,5 @@
 [Unit]
+ConditionPathExists=!/etc/ap-routr/closed
 Description=Hotspot keeper
 After=NetworkManager.service firewalld.service
 Wants=NetworkManager.service

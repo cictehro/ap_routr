@@ -9,6 +9,7 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 const HELPER = '/usr/lib/ap-routr/helper';
 const PORTAL_SHOW = '/usr/lib/ap-routr/portal-show';
 const PORTAL_STATUS = '/run/hotspot-portal-status';
+const CLOSED = '/etc/ap-routr/closed';
 
 function run(argv, done) {
     const p = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE);
@@ -20,6 +21,20 @@ function run(argv, done) {
 
 export default class HotspotExtension extends Extension {
     enable() {
+        this._closed = Gio.File.new_for_path(CLOSED);
+        this._monitor = this._closed.monitor_file(Gio.FileMonitorFlags.NONE, null);
+        this._monitor.connect('changed', () => this._sync());
+        this._sync();
+    }
+
+    _sync() {
+        if (this._closed.query_exists(null))
+            this._hide();
+        else if (!this._button)
+            this._show();
+    }
+
+    _show() {
         this._button = new PanelMenu.Button(0.5, 'Hotspot');
         this._icon = new St.Icon({style_class: 'system-status-icon', gicon: Gio.icon_new_for_string(`${this.path}/local-hotspot-symbolic.svg`)});
         this._button.add_child(this._icon);
@@ -33,6 +48,7 @@ export default class HotspotExtension extends Extension {
         menu.addAction('Restart NetworkManager', () => this._helper('restart-nm'));
         this._loginItem = menu.addAction('Login to network', () => this._showLogin());
         this._loginItem.visible = false;
+        menu.addAction('Close App', () => this._helper('quit'));
         menu.connect('open-state-changed', () => this._refresh());
         Main.panel.addToStatusArea(this.uuid, this._button);
         this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 5, () => {
@@ -47,7 +63,8 @@ export default class HotspotExtension extends Extension {
         run(['pkexec', HELPER, cmd], (ok, out) => {
             if (!ok && this._button)
                 Main.notify('Hotspot', out);
-            this._refresh();
+            if (this._button)
+                this._refresh();
         });
     }
 
@@ -79,9 +96,18 @@ export default class HotspotExtension extends Extension {
         this._refreshLoginStatus();
     }
 
-    disable() {
+    _hide() {
+        if (!this._button)
+            return;
         GLib.source_remove(this._timer);
         this._button.destroy();
         this._button = null;
+        this._loginItem = null;
+    }
+
+    disable() {
+        this._monitor.cancel();
+        this._monitor = null;
+        this._hide();
     }
 }

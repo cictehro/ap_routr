@@ -1,4 +1,5 @@
 [Unit]
+ConditionPathExists=!/etc/ap-routr/closed
 Description=Wi-Fi login page catcher
 After=NetworkManager.service
 
