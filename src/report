@@ -19,7 +19,7 @@ SECTIONS = (
     ("Wi-Fi state", "iw dev; iw reg get; for d in $(iw dev | awk '$1==\"Interface\"{print $2}'); do echo == $d; iw dev $d link; iw dev $d get power_save; iw dev $d station dump; done"),
     ("Wi-Fi capabilities", "iw phy"),
     ("Network", "nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device; ip -br addr; ip rule; ip route show table all | head -60; sysctl net.ipv4.ip_forward net.ipv4.tcp_congestion_control"),
-    ("Firewall", "iptables -S | head -80; iptables -t nat -S | head -60; nft list table ip hotspot_ttl; nft list table inet hotspot_ttl_in; firewall-cmd --get-active-zones"),
+    ("Firewall", "iptables -S | head -80; iptables -t nat -S | head -60; nft list table ip hotspot_ttl; nft list table ip hotspot_ttl_in; firewall-cmd --get-active-zones"),
     ("Services", f"systemctl status --no-pager -n 0 {UNITS}; ps -C hostapd,dnsmasq -o pid,pcpu,rss,etime,args; for u in {UNITS}; do echo $u; systemctl show $u -p CPUUsageNSec -p MemoryCurrent -p NRestarts -p ActiveEnterTimestamp; done"),
     ("Hotspot config", "cat /run/hotspot-ap/hostapd.conf /run/hotspot-ap/dnsmasq.conf"),
     ("Event log", "cat /var/log/ap-routr.log.1 /var/log/ap-routr.log 2>/dev/null | tail -500"),

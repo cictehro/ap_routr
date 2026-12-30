@@ -165,7 +165,7 @@ ttl_on() {
 
 ttl_off() {
   nft delete table ip hotspot_ttl >/dev/null 2>&1
-  nft delete table inet hotspot_ttl_in >/dev/null 2>&1
+  nft delete table ip hotspot_ttl_in >/dev/null 2>&1
 }
 
 stop_ap() {

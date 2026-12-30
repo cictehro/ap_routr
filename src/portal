@@ -158,7 +158,7 @@ def _handle(dev, key, dismissed, force):
                 write_status("none")
                 return
         dismissed[key] = time.monotonic()
-        write_status("none")
+        write_status("needed" if state(probe(*isolated("nobody", [])))[0] == "portal" else "none")
     finally:
         if proc:
             stop(proc)
