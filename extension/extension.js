@@ -51,11 +51,23 @@ export default class HotspotExtension extends Extension {
         menu.addAction('Close App', () => this._helper('quit'));
         menu.connect('open-state-changed', () => this._refresh());
         Main.panel.addToStatusArea(this.uuid, this._button);
-        this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 5, () => {
+        this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
             this._refresh();
             return GLib.SOURCE_CONTINUE;
         });
+        this._events = Gio.Subprocess.new(['stdbuf', '-oL', 'iw', 'event'], Gio.SubprocessFlags.STDOUT_PIPE);
+        this._listen(new Gio.DataInputStream({base_stream: this._events.get_stdout_pipe()}));
         this._refresh();
+    }
+
+    _listen(stream) {
+        stream.read_line_async(GLib.PRIORITY_DEFAULT, null, (o, res) => {
+            const [line] = o.read_line_finish(res);
+            if (line === null || !this._button)
+                return;
+            this._refresh();
+            this._listen(stream);
+        });
     }
 
     _helper(cmd) {
@@ -100,6 +112,7 @@ export default class HotspotExtension extends Extension {
         if (!this._button)
             return;
         GLib.source_remove(this._timer);
+        this._events.force_exit();
         this._button.destroy();
         this._button = null;
         this._loginItem = null;

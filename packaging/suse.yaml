@@ -147,6 +147,18 @@ contents:
     dst: /usr/share/gnome-shell/extensions/hotspot@local/local-hotspot-off-symbolic.svg
     file_info:
       mode: 0644
+  - src: data/ap-routr-home-symbolic.svg
+    dst: /usr/share/icons/hicolor/symbolic/apps/ap-routr-home-symbolic.svg
+    file_info:
+      mode: 0644
+  - src: data/ap-routr-devices-symbolic.svg
+    dst: /usr/share/icons/hicolor/symbolic/apps/ap-routr-devices-symbolic.svg
+    file_info:
+      mode: 0644
+  - src: data/ap-routr-settings-symbolic.svg
+    dst: /usr/share/icons/hicolor/symbolic/apps/ap-routr-settings-symbolic.svg
+    file_info:
+      mode: 0644
 scripts:
   postinstall: packaging/postinstall.sh
   preremove: packaging/preremove.sh

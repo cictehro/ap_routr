@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import json, os, re, subprocess, time
+import threading, json, os, re, subprocess, time
 
 CONF, WANT = "/etc/ap-routr/keeper.json", "/etc/ap-routr/want"
 HELPER = "/usr/lib/ap-routr/helper"
@@ -166,40 +166,74 @@ def problem(f):
     return ""
 
 USAGE = "/etc/ap-routr/usage.json"
-counters, stored = {}, [None, 0, False]
+STATE = "/etc/ap-routr/usage-state.json"
+LIVE = "/run/hotspot-usage.json"
+woken = threading.Event()
+
+def read_json(path, fallback):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return fallback
+
+def write_json(path, data):
+    with open(path + ".new", "w") as f:
+        json.dump(data, f)
+    os.chmod(path + ".new", 0o644)
+    os.replace(path + ".new", path)
 
 def usage():
-    if stored[0] is None:
+    days = read_json(USAGE, {})
+    fresh = not os.path.exists(STATE)
+    state = read_json(STATE, {"names": {}, "sessions": {}})
+    saved, dirty = 0, True
+    while True:
+        dump = run("iw", "dev", "ap0", "station", "dump")[1] if ap_exists() else ""
+        for block in re.split(r"(?m)^Station ", dump)[1:]:
+            mac = block.split()[0].lower()
+            found = [re.search(p + r":\s+(\d+)", block) for p in ("rx bytes", "tx bytes")]
+            if not all(found):
+                continue
+            up, down = (int(m.group(1)) for m in found)
+            since = re.search(r"associated at \[boottime\]:\s+([\d.]+)", block)
+            key = since.group(1) if since else ""
+            old = state["sessions"].get(mac)
+            if old and old[0] == key and up >= old[1] and down >= old[2]:
+                add = (up - old[1], down - old[2])
+            else:
+                add = (0, 0) if fresh else (up, down)
+            state["sessions"][mac] = [key, up, down]
+            if any(add):
+                total = days.setdefault(time.strftime("%F"), {}).setdefault(mac, [0, 0])
+                total[0] += add[0]
+                total[1] += add[1]
+                dirty = True
+        fresh = False
+        for line in run("cat", "/run/hotspot-ap/dnsmasq.leases")[1].splitlines():
+            p = line.split()
+            if len(p) >= 4 and p[3] != "*" and state["names"].get(p[1].lower()) != p[3]:
+                state["names"][p[1].lower()] = p[3]
+                dirty = True
         try:
-            with open(USAGE) as f:
-                stored[0] = json.load(f)
-        except (OSError, ValueError):
-            stored[0] = {}
-    dump = run("iw", "dev", "ap0", "station", "dump")[1] if ap_exists() else ""
-    for block in re.split(r"(?m)^Station ", dump)[1:]:
-        mac = block.split()[0].lower()
-        found = [re.search(p + r":\s+(\d+)", block) for p in ("rx bytes", "tx bytes", "connected time")]
-        if not all(found):
-            continue
-        up, down, age = (int(m.group(1)) for m in found)
-        old = counters.get(mac)
-        counters[mac] = (up, down)
-        if old is None and age > 15:
-            continue
-        if old is None or up < old[0] or down < old[1]:
-            old = (0, 0)
-        if (up, down) != old:
-            total = stored[0].setdefault(time.strftime("%F"), {}).setdefault(mac, [0, 0])
-            total[0] += up - old[0]
-            total[1] += down - old[1]
-            stored[2] = True
-    if stored[2] and time.monotonic() - stored[1] > 30:
-        stored[0] = {day: stored[0][day] for day in sorted(stored[0])[-30:]}
-        with open(USAGE + ".new", "w") as f:
-            json.dump(stored[0], f)
-        os.chmod(USAGE + ".new", 0o644)
-        os.replace(USAGE + ".new", USAGE)
-        stored[1], stored[2] = time.monotonic(), False
+            write_json(LIVE, {"days": days, "names": state["names"]})
+            if dirty and time.monotonic() - saved > 10:
+                days = {day: days[day] for day in sorted(days)[-365:]}
+                write_json(USAGE, days)
+                write_json(STATE, state)
+                saved, dirty = time.monotonic(), False
+        except OSError as e:
+            log(f"usage not saved: {e}")
+        time.sleep(1)
+
+def watch():
+    while True:
+        p = subprocess.Popen(["stdbuf", "-oL", "iw", "event"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        for line in p.stdout:
+            if not line.startswith("ap") and ("disconnected" in line or "connected to" in line):
+                woken.set()
+        p.wait()
+        time.sleep(2)
 
 def main():
     log("started")
@@ -212,14 +246,16 @@ def main():
     lost = None
     roamed = restarted = time.monotonic()
     tried = steered = 0
+    threading.Thread(target=usage, daemon=True).start()
+    threading.Thread(target=watch, daemon=True).start()
     while True:
-        time.sleep(5)
+        woken.wait(5)
+        woken.clear()
         cfg = json.load(open(CONF))
         d = device()
         if not d:
             continue
         tune(d)
-        usage()
         if system_ap():
             if wanted() or ap_exists():
                 helper("yield", "a system hotspot is active")

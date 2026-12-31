@@ -5,6 +5,7 @@ import re
 import socket
 import sys
 import time
+import datetime
 import subprocess
 import threading
 import gi
@@ -29,6 +30,16 @@ CSS = """
 list.panel > row { border-bottom: none; border-radius: 18px; }
 preferencesgroup list.boxed-list { border-radius: 16px; box-shadow: none; }
 button.pill.suggested-action { background: #1459d9; color: #ffffff; }
+.rail { padding: 6px; }
+.rail button { min-width: 64px; padding: 10px 4px; border-radius: 18px; font-size: 11px; font-weight: 600; background: none; }
+.rail button:checked { background: alpha(#1459d9, 0.14); color: #3584e4; }
+.total { font-size: 40px; font-weight: 600; }
+.card-box { background: alpha(#1459d9, 0.08); border-radius: 20px; padding: 18px; }
+progressbar.share trough, progressbar.share progress { min-height: 8px; border-radius: 4px; border: none; }
+progressbar.share progress { background: #1459d9; }
+progressbar.day trough, progressbar.day progress { min-width: 6px; border-radius: 3px; border: none; }
+progressbar.day trough { background: alpha(#1459d9, 0.10); }
+progressbar.day progress { background: #1459d9; }
 .qr-frame { background: #ffffff; border-radius: 24px; padding: 16px; }
 """
 
@@ -64,23 +75,27 @@ def options():
         return {}
 
 
-def usage_days():
+def usage_data():
     try:
-        with open("/etc/ap-routr/usage.json") as f:
+        with open("/run/hotspot-usage.json") as f:
             return json.load(f)
     except Exception:
-        return {}
+        pass
+    try:
+        with open("/etc/ap-routr/usage.json") as f:
+            return {"days": json.load(f), "names": {}}
+    except Exception:
+        return {"days": {}, "names": {}}
 
 
-def usage_total(days, count, mac=None):
-    since = time.strftime("%F", time.localtime(time.time() - (count - 1) * 86400))
-    up = down = 0
+def usage_range(days, first, last):
+    totals = {}
     for day, devices in days.items():
-        if day >= since:
-            for key, (u, d) in devices.items():
-                if mac in (None, key):
-                    up, down = up + u, down + d
-    return up, down
+        if first.isoformat() <= day <= last.isoformat():
+            for mac, (up, down) in devices.items():
+                old = totals.get(mac, (0, 0))
+                totals[mac] = (old[0] + up, old[1] + down)
+    return totals
 
 
 def size(n):
@@ -96,7 +111,7 @@ def traffic(pair):
 
 def duration(s):
     h, m = s // 3600, s % 3600 // 60
-    return f"{h} h {m} min" if h else (f"{m} min" if m else f"{s} s")
+    return f"{h} h {m} min" if h else (f"{m} min {s % 60} s" if m else f"{s} s")
 
 
 def link_info(dev):
@@ -318,7 +333,7 @@ class Win(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app)
         self.set_title("Hotspot")
-        self.set_default_size(420, 720)
+        self.set_default_size(540, 760)
         self.busy = False
         self.polling = False
         self.fetching = False
@@ -352,11 +367,27 @@ class Win(Adw.ApplicationWindow):
         view.add_top_bar(self.banner)
 
         self.stack = Adw.ViewStack()
-        view.set_content(self.stack)
-        bar = Adw.ViewSwitcherBar()
-        bar.set_stack(self.stack)
-        bar.set_reveal(True)
-        view.add_bottom_bar(bar)
+        self.stack.set_hexpand(True)
+        rail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, valign=Gtk.Align.CENTER)
+        rail.add_css_class("rail")
+        self.tabs = {}
+        for name, title in (("home", "Home"), ("devices", "Devices"), ("settings", "Settings")):
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            icon = Gtk.Image.new_from_icon_name(f"ap-routr-{name}-symbolic")
+            icon.set_pixel_size(22)
+            inner.append(icon)
+            inner.append(Gtk.Label(label=title))
+            tab = Gtk.ToggleButton(child=inner, active=name == "home")
+            if self.tabs:
+                tab.set_group(self.tabs["home"])
+            tab.connect("toggled", lambda b, n=name: b.get_active() and self.stack.set_visible_child_name(n))
+            self.tabs[name] = tab
+            rail.append(tab)
+        self.stack.connect("notify::visible-child-name", lambda s, _: self.tabs[s.get_visible_child_name()].set_active(True))
+        body = Gtk.Box()
+        body.append(rail)
+        body.append(self.stack)
+        view.set_content(body)
 
         self.build_home()
         self.build_devices()
@@ -364,7 +395,18 @@ class Win(Adw.ApplicationWindow):
 
         threading.Thread(target=self.load_settings, daemon=True).start()
         self.poll_now()
-        GLib.timeout_add_seconds(3, self.poll_now)
+        GLib.timeout_add(1000, self.poll_now)
+        for command in (["iw", "event"], ["nmcli", "monitor"]):
+            threading.Thread(target=self.watch, args=(command,), daemon=True).start()
+
+    def watch(self, command):
+        try:
+            p = subprocess.Popen(["stdbuf", "-oL", *command], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except OSError:
+            return
+        self.connect("close-request", lambda _: p.terminate())
+        for _ in p.stdout:
+            GLib.idle_add(lambda: self.poll_now() and False)
 
     def add_page(self, name, title, icon, children):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
@@ -413,15 +455,98 @@ class Win(Adw.ApplicationWindow):
         self.add_page("home", "Home", "go-home-symbolic", [self.toggle, self.h_title, self.count, panel])
 
     def build_devices(self):
-        use = Adw.PreferencesGroup(title="Usage")
-        self.use_values = []
-        for title, days in (("Today", 1), ("Last 7 days", 7), ("Last 30 days", 30)):
-            row = mkrow(title)
-            self.use_values.append((value(row, 28), days))
-            use.add(row)
         self.dev_group = Adw.PreferencesGroup(title="Connected", description="No devices connected")
         self.blk_group = Adw.PreferencesGroup(title="Blocked", description="None")
-        self.add_page("devices", "Devices", "computer-symbolic", [self.dev_group, use, self.blk_group])
+        self.add_page("devices", "Devices", "computer-symbolic", [self.dev_group, self.build_usage(), self.blk_group])
+
+    def build_usage(self):
+        today = datetime.date.today()
+        self.range = [today, today]
+        self.usage_key = None
+        self.series = []
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        title = Gtk.Label(label="Usage", xalign=0)
+        title.add_css_class("heading")
+        box.append(title)
+        pick = Gtk.Box(spacing=8, homogeneous=True)
+        self.date_buttons = []
+        for index in (0, 1):
+            calendar = Gtk.Calendar()
+            button = Gtk.MenuButton(popover=Gtk.Popover(child=calendar))
+            calendar.connect("day-selected", self.on_date, index)
+            self.date_buttons.append(button)
+            pick.append(button)
+        box.append(pick)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card.add_css_class("card-box")
+        self.total = Gtk.Label(xalign=0)
+        self.total.add_css_class("total")
+        self.split = Gtk.Label(xalign=0)
+        self.chart = Gtk.Box(spacing=3, homogeneous=True, margin_top=10, height_request=110)
+        for widget in (self.total, self.split, self.chart):
+            card.append(widget)
+        box.append(card)
+        self.shares = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin_top=6)
+        box.append(self.shares)
+        self.show_dates()
+        return box
+
+    def on_date(self, calendar, index):
+        d = calendar.get_date()
+        self.range[index] = datetime.date(d.get_year(), d.get_month(), d.get_day_of_month())
+        if self.range[0] > self.range[1]:
+            self.range[1 - index] = self.range[index]
+        self.date_buttons[index].popdown()
+        self.show_dates()
+        self.refresh_usage()
+
+    def show_dates(self):
+        for button, label, day in zip(self.date_buttons, ("From", "To"), self.range):
+            button.set_label(f"{label}  {day.day} {day.strftime('%b')}")
+
+    def refresh_usage(self):
+        data = usage_data()
+        first, last = self.range
+        totals = usage_range(data["days"], first, last)
+        names = {**data["names"], **self.names}
+        key = (first, last, tuple(sorted(totals.items())), tuple(sorted(names.items())))
+        if key == self.usage_key:
+            return
+        self.usage_key = key
+        up = sum(v[0] for v in totals.values())
+        down = sum(v[1] for v in totals.values())
+        self.total.set_text(size(up + down))
+        self.split.set_text(traffic((up, down)))
+        count = (last - first).days + 1
+        self.series = [sum(u + d for u, d in data["days"].get((first + datetime.timedelta(i)).isoformat(), {}).values()) for i in range(count)] if 1 < count <= 366 else []
+        self.chart.set_visible(bool(self.series))
+        while bar := self.chart.get_first_child():
+            self.chart.remove(bar)
+        for i, amount in enumerate(self.series):
+            bar = Gtk.ProgressBar(orientation=Gtk.Orientation.VERTICAL, inverted=True, halign=Gtk.Align.CENTER)
+            bar.add_css_class("day")
+            bar.set_fraction(amount / (max(self.series) or 1))
+            day = first + datetime.timedelta(i)
+            bar.set_tooltip_text(f"{day.day} {day.strftime('%b')}: {size(amount)}")
+            self.chart.append(bar)
+        while child := self.shares.get_first_child():
+            self.shares.remove(child)
+        for mac, pair in sorted(totals.items(), key=lambda item: -sum(item[1])):
+            head = Gtk.Box(spacing=8)
+            name = Gtk.Label(label=names.get(mac) or mac, xalign=0, hexpand=True)
+            name.set_ellipsize(3)
+            amount = Gtk.Label(label=size(sum(pair)))
+            amount.add_css_class("heading")
+            head.append(name)
+            head.append(amount)
+            bar = Gtk.ProgressBar(fraction=sum(pair) / max(up + down, 1))
+            bar.add_css_class("share")
+            detail = Gtk.Label(label=traffic(pair), xalign=0)
+            detail.add_css_class("caption")
+            item = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            for widget in (head, bar, detail):
+                item.append(widget)
+            self.shares.append(item)
 
     def build_settings(self):
         grp = Adw.PreferencesGroup(title="Network")
@@ -686,7 +811,11 @@ class Win(Adw.ApplicationWindow):
         GLib.idle_add(self.apply, info, system, link, sts, ipmap, blocked)
 
     def fetch_leases(self):
-        rc, out = helper("leases")
+        try:
+            with open("/run/hotspot-ap/dnsmasq.leases") as f:
+                out = f.read()
+        except OSError:
+            out = helper("leases")[1]
         names = {}
         for line in out.splitlines():
             p = line.split()
@@ -697,6 +826,8 @@ class Win(Adw.ApplicationWindow):
     def got_leases(self, names):
         self.names.update(names)
         self.fetching = False
+        for mac in self.stations:
+            self.names.setdefault(mac, "")
         return False
 
     def apply(self, info, system, link, sts, ipmap, blocked):
@@ -719,14 +850,12 @@ class Win(Adw.ApplicationWindow):
         self.wifi_row.set_subtitle(esc(text))
         self.stations = {s["mac"]: s for s in sts}
         self.ipmap = ipmap
-        days = usage_days()
-        for label, count in self.use_values:
-            label.set_text(traffic(usage_total(days, count)))
+        self.refresh_usage()
         self.sync_devices()
         self.sync_blocked(blocked)
         self.fill_detail()
         self.tick += 1
-        if sts and not self.fetching and self.tick % 3 == 0 and any(m not in self.names for m in self.stations):
+        if sts and not self.fetching and any(not self.names.get(m) for m in self.stations) and self.tick % 3 == 1:
             self.fetching = True
             threading.Thread(target=self.fetch_leases, daemon=True).start()
         return False
@@ -739,7 +868,7 @@ class Win(Adw.ApplicationWindow):
                 self.dev_group.add(row)
                 self.dev_rows[mac] = row
             row.set_title(esc(self.names.get(mac) or "Unknown device"))
-            row.set_subtitle(esc(f"{self.ipmap.get(mac, 'no address yet')}  \u00b7  {mac}\nConnected {duration(s['time'])}"))
+            row.set_subtitle(esc(f"{self.ipmap.get(mac, 'no address yet')}  \u00b7  {mac}\nConnected {duration(s['time'])}  \u00b7  {traffic((s['up'], s['down']))}"))
         for mac in list(self.dev_rows):
             if mac not in self.stations:
                 self.dev_group.remove(self.dev_rows.pop(mac))
@@ -752,7 +881,7 @@ class Win(Adw.ApplicationWindow):
         for title, keys in (
             ("Connection", ("IP address", "MAC address", "Connected for", "Signal", "Speed to device", "Speed from device")),
             ("Security", ("Protection", "Encryption", "Authorized", "Protected management frames", "Address type")),
-            ("Usage", ("This session", "Today", "Last 30 days")),
+            ("Usage", ("This session", "Today")),
         ):
             group = Adw.PreferencesGroup(title=title)
             for key in keys:
@@ -789,10 +918,10 @@ class Win(Adw.ApplicationWindow):
             return
         mac, rows = self.detail
         s = self.stations.get(mac)
-        days = usage_days()
+        today = datetime.date.today()
+        used = usage_range(usage_data()["days"], today, today)
         rows["MAC address"].set_text(mac)
-        rows["Today"].set_text(traffic(usage_total(days, 1, mac)))
-        rows["Last 30 days"].set_text(traffic(usage_total(days, 30, mac)))
+        rows["Today"].set_text(traffic(used.get(mac, (0, 0))))
         rows["Protection"].set_text("WPA2 Personal")
         rows["Encryption"].set_text("AES (CCMP)")
         rows["Address type"].set_text("Private (randomised)" if int(mac[:2], 16) & 2 else "Hardware")
