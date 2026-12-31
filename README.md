@@ -25,7 +25,8 @@ The first password is random. You can see and change it in the app.
 - NetworkManager
 - A Wi-Fi card that supports AP mode
 
-- Built and tested on Fedora running Intel. Other distros and cards not guaranteed.
+##
+Built and tested on Fedora running Intel. Other distros and cards not guaranteed.
 
 ## Updates
 
