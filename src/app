@@ -2,7 +2,6 @@
 import json
 import os
 import re
-import socket
 import sys
 import time
 import datetime
@@ -16,7 +15,6 @@ from gi.repository import Gtk, Adw, Gdk, GLib
 HELPER = "/usr/lib/ap-routr/helper"
 BLOCKED = "/etc/ap-routr/blocked"
 ISSUES = "https://github.com/cictehro/ap_routr/issues/new"
-BLANK = "\u3164"
 esc = GLib.markup_escape_text
 
 CSS = """
@@ -286,10 +284,6 @@ def qr_texture(text):
         return None
 
 
-def shown_name(ssid):
-    return "(blank name)" if ssid.strip() in ("", BLANK) else ssid
-
-
 def mkrow(title, sub="", cb=None, icon=None):
     r = Adw.ActionRow()
     r.set_title(esc(title))
@@ -351,7 +345,6 @@ class Win(Adw.ApplicationWindow):
         self.filling = False
         self.revealed = False
         self.qr_dialog = None
-        self.last_name = socket.gethostname().split(".")[0] or "Laptop"
         self.hide_token = 0
         self.buttons = []
 
@@ -365,6 +358,7 @@ class Win(Adw.ApplicationWindow):
         view.add_top_bar(header)
 
         self.banner = Adw.Banner()
+        self.banner.set_use_markup(False)
         self.banner.connect("button-clicked", lambda b: b.set_revealed(False))
         view.add_top_bar(self.banner)
 
@@ -466,26 +460,14 @@ class Win(Adw.ApplicationWindow):
         self.add_page("devices", "Devices", "computer-symbolic", [self.dev_group, self.build_usage(), self.blk_group])
 
     def build_usage(self):
-        today = datetime.date.today()
-        self.range = [today, today]
         self.usage_key = None
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         head = Gtk.Box()
         title = Gtk.Label(label="Usage", xalign=0, hexpand=True)
         title.add_css_class("heading")
         head.append(title)
-        pick = Gtk.Box(spacing=12, margin_top=8, margin_bottom=8, margin_start=8, margin_end=8)
-        self.calendars = []
-        for index, label in enumerate(("From", "To")):
-            column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            column.append(Gtk.Label(label=label, xalign=0))
-            calendar = Gtk.Calendar()
-            calendar.connect("day-selected", self.on_date, index)
-            column.append(calendar)
-            self.calendars.append(calendar)
-            pick.append(column)
-        self.period = Gtk.MenuButton(popover=Gtk.Popover(child=pick), always_show_arrow=True)
-        self.period.add_css_class("pill")
+        self.period = Gtk.DropDown.new_from_strings(["Today", "7 days", "30 days"])
+        self.period.connect("notify::selected", lambda *_: self.refresh_usage())
         head.append(self.period)
         box.append(head)
         hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
@@ -509,25 +491,12 @@ class Win(Adw.ApplicationWindow):
         self.shares = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self.shares.add_css_class("boxed-list")
         box.append(self.shares)
-        self.show_dates()
         return box
-
-    def on_date(self, calendar, index):
-        d = calendar.get_date()
-        self.range[index] = datetime.date(d.get_year(), d.get_month(), d.get_day_of_month())
-        if self.range[0] > self.range[1]:
-            self.range[1 - index] = self.range[index]
-        self.show_dates()
-        self.refresh_usage()
-
-    def show_dates(self):
-        first, last = (f"{d.day} {d.strftime('%b')}" for d in self.range)
-        today = datetime.date.today()
-        self.period.set_label("Today" if self.range == [today, today] else (first if first == last else f"{first} \u2013 {last}"))
 
     def refresh_usage(self):
         data = usage_data()
-        first, last = self.range
+        last = datetime.date.today()
+        first = last - datetime.timedelta((1, 7, 30)[self.period.get_selected()] - 1)
         totals = usage_range(data["days"], first, last)
         names = {**data["names"], **{mac: name for mac, name in self.names.items() if name}}
         key = (first, last, tuple(sorted(totals.items())), tuple(sorted(names.items())))
@@ -582,12 +551,11 @@ class Win(Adw.ApplicationWindow):
 
     def build_settings(self):
         grp = Adw.PreferencesGroup(title="Network")
-        self.mode_row = Adw.ComboRow(title="Name style")
-        self.mode_row.set_model(Gtk.StringList.new(["Normal name", "Blank name (still visible)", "Hidden network"]))
-        self.mode_row.connect("notify::selected", self.on_mode)
         self.name_row = Adw.EntryRow(title="Name")
         self.pass_row = Adw.PasswordEntryRow(title="Password")
-        for row in (self.mode_row, self.name_row, self.pass_row):
+        self.mode_row = Adw.ComboRow(title="Visibility")
+        self.mode_row.set_model(Gtk.StringList.new(["Visible", "Hidden"]))
+        for row in (self.name_row, self.pass_row, self.mode_row):
             grp.add(row)
         self.save = mkbtn("Save", self.on_save, "suggested-action")
         self.save.add_css_class("pill")
@@ -656,7 +624,7 @@ class Win(Adw.ApplicationWindow):
         frame = Gtk.Box(halign=Gtk.Align.CENTER)
         frame.add_css_class("qr-frame")
         frame.append(picture)
-        name = Gtk.Label(label=shown_name(n), wrap=True)
+        name = Gtk.Label(label=n, wrap=True)
         name.add_css_class("state")
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, margin_start=28, margin_end=28, margin_bottom=28)
         box.append(frame)
@@ -698,45 +666,26 @@ class Win(Adw.ApplicationWindow):
         threading.Thread(target=lambda: GLib.idle_add(done, *helper("report")), daemon=True).start()
 
     def load_settings(self):
-        rc, out = helper("get")
-        if rc == 0:
-            lines = out.splitlines()
-            if len(lines) >= 3:
-                GLib.idle_add(self.apply_cfg, lines[0], lines[1], lines[2] == "1")
+        try:
+            r = subprocess.run(["pkexec", HELPER, "get"], capture_output=True, text=True, timeout=240)
+        except Exception:
+            return
+        lines = r.stdout.split("\n")
+        if r.returncode == 0 and len(lines) >= 3:
+            GLib.idle_add(self.apply_cfg, lines[0], lines[1], lines[2] == "1")
 
     def apply_cfg(self, n, p, h):
         self.cfg = (n, p, h)
         self.filling = True
-        mode = 1 if n == BLANK else (2 if h else 0)
-        self.mode_row.set_selected(mode)
-        if mode == 1:
-            self.name_row.set_text("")
-        else:
-            self.name_row.set_text(n)
-            self.last_name = n
-        self.name_row.set_sensitive(mode != 1)
+        self.mode_row.set_selected(1 if h else 0)
+        self.name_row.set_text(n)
         self.pass_row.set_text(p)
         self.filling = False
         self.update_connect()
         return False
 
-    def on_mode(self, row, _):
-        if self.filling:
-            return
-        mode = row.get_selected()
-        cur = self.name_row.get_text().strip()
-        if mode == 1:
-            if cur and cur != BLANK:
-                self.last_name = cur
-            self.name_row.set_text("")
-        elif not cur:
-            self.name_row.set_text(self.last_name)
-        self.name_row.set_sensitive(mode != 1)
-
     def check_save(self, *_):
-        mode = self.mode_row.get_selected()
-        name = BLANK if mode == 1 else self.name_row.get_text().strip()
-        now = (name, self.pass_row.get_text(), mode == 2)
+        now = (self.name_row.get_text(), self.pass_row.get_text(), self.mode_row.get_selected() == 1)
         self.save.set_sensitive(bool(self.cfg) and not self.busy and not self.filling and now != self.cfg)
 
     def update_connect(self):
@@ -744,7 +693,7 @@ class Win(Adw.ApplicationWindow):
             return
         self.check_save()
         n, p, h = self.cfg
-        self.name_value.set_text(shown_name(n) + (" (hidden)" if h else ""))
+        self.name_value.set_text(n)
         self.pass_value.set_text(p if self.revealed else "\u2022" * 8)
 
     def copy(self, text, what):
@@ -763,7 +712,7 @@ class Win(Adw.ApplicationWindow):
             b.set_sensitive(s)
 
     def show_banner(self, text, button):
-        self.banner.set_title(esc(text))
+        self.banner.set_title(text)
         self.banner.set_button_label("Dismiss" if button else None)
         self.banner.set_revealed(True)
 
@@ -811,17 +760,12 @@ class Win(Adw.ApplicationWindow):
         self.act("Restarting NetworkManager...", lambda: nm_job(was))
 
     def on_save(self, _):
-        mode = self.mode_row.get_selected()
+        name = self.name_row.get_text()
         pw = self.pass_row.get_text()
-        if mode == 1:
-            name = BLANK
-            hidden = False
-        else:
-            name = self.name_row.get_text().strip()
-            hidden = mode == 2
-            if not name or name == BLANK:
-                self.show_banner("Type a name first", True)
-                return
+        hidden = self.mode_row.get_selected() == 1
+        if not name:
+            self.show_banner("Type a name first", True)
+            return
         if len(name.encode()) > 32:
             self.show_banner("Name must be at most 32 bytes", True)
             return
@@ -885,7 +829,7 @@ class Win(Adw.ApplicationWindow):
         self.count.set_label(f"{n} device{'' if n == 1 else 's'} connected" if n else "No devices connected")
         if link:
             band = "2.4 GHz" if link["freq"] < 2500 else "5 GHz"
-            text = f"{shown_name(link['ssid'])}  \u00b7  {band}  \u00b7  {link['signal']} dBm"
+            text = f"{link['ssid']}  \u00b7  {band}  \u00b7  {link['signal']} dBm"
         else:
             text = "Wi-Fi not connected"
         if info:

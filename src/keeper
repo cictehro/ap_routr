@@ -183,15 +183,45 @@ def write_json(path, data):
     os.chmod(path + ".new", 0o644)
     os.replace(path + ".new", path)
 
+def first_day():
+    return time.strftime("%F", time.localtime(time.time() - 29 * 86400))
+
+def prune(days, state, present):
+    old = [day for day in days if day < first_day()]
+    for day in old:
+        del days[day]
+    keep = present.union(*days.values())
+    dropped = False
+    for table in state.values():
+        for mac in [m for m in table if m not in keep]:
+            del table[mac]
+            dropped = True
+    return bool(old) or dropped
+
+def prune_log():
+    first = first_day()
+    for path in (LOG, LOG + ".1"):
+        try:
+            with open(path, errors="replace") as f:
+                lines = f.readlines()
+            kept = [line for line in lines if not re.match(r"\d{4}-\d\d-\d\d ", line) or line[:10] >= first]
+            if len(kept) != len(lines):
+                with open(path, "w") as f:
+                    f.writelines(kept)
+        except OSError:
+            pass
+
 def usage():
     days = read_json(USAGE, {})
     fresh = not os.path.exists(STATE)
     state = read_json(STATE, {"names": {}, "sessions": {}})
-    saved, dirty = 0, True
+    saved, dirty, pruned = 0, True, None
     while True:
         dump = run("iw", "dev", "ap0", "station", "dump")[1] if ap_exists() else ""
+        present = set()
         for block in re.split(r"(?m)^Station ", dump)[1:]:
             mac = block.split()[0].lower()
+            present.add(mac)
             found = [re.search(p + r":\s+(\d+)", block) for p in ("rx bytes", "tx bytes")]
             if not all(found):
                 continue
@@ -212,13 +242,19 @@ def usage():
         fresh = False
         for line in run("cat", "/run/hotspot-ap/dnsmasq.leases")[1].splitlines():
             p = line.split()
+            if len(p) >= 4:
+                present.add(p[1].lower())
             if len(p) >= 4 and p[3] != "*" and state["names"].get(p[1].lower()) != p[3]:
                 state["names"][p[1].lower()] = p[3]
                 dirty = True
+        if prune(days, state, present):
+            dirty = True
+        if pruned != time.strftime("%F"):
+            prune_log()
+            pruned = time.strftime("%F")
         try:
             write_json(LIVE, {"days": days, "names": state["names"]})
             if dirty and time.monotonic() - saved > 10:
-                days = {day: days[day] for day in sorted(days)[-365:]}
                 write_json(USAGE, days)
                 write_json(STATE, state)
                 saved, dirty = time.monotonic(), False
