@@ -27,5 +27,15 @@ systemctl reload NetworkManager
 systemctl enable hotspot-keeper hotspot-portal ap-routr-update.timer
 systemctl restart hotspot-keeper hotspot-portal
 systemctl start ap-routr-update.timer
+for pid in $(pgrep -f '^(/usr/bin/)?python3 /usr/bin/ap-routr$'); do
+  uid=$(stat -c %u "/proc/$pid")
+  args=()
+  while IFS= read -r -d '' v; do
+    case $v in WAYLAND_DISPLAY=*|DISPLAY=*|XAUTHORITY=*) args+=("--setenv=$v") ;; esac
+  done < "/proc/$pid/environ"
+  kill "$pid"
+  for i in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  systemd-run --quiet --user --machine="$uid@.host" --collect "${args[@]}" /usr/bin/ap-routr || echo "Open Hotspot again to see the new version"
+done
 echo "Top-bar menu on GNOME: log out and in, then run: gnome-extensions enable hotspot@local"
 exit 0
