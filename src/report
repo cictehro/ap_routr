@@ -2,7 +2,7 @@
 import ipaddress, os, re, shlex, subprocess, time
 
 ENV = dict(os.environ, LC_ALL="C.UTF-8")
-UNITS = "hotspot-keeper hotspot-portal hotspot-ap hotspot-dns"
+UNITS = "hotspot-keeper hotspot-portal hotspot-ap hotspot-dns hotspot-dot"
 
 def sh(command):
     try:

@@ -30,16 +30,18 @@ CSS = """
 list.panel > row { border-bottom: none; border-radius: 18px; }
 preferencesgroup list.boxed-list { border-radius: 16px; box-shadow: none; }
 button.pill.suggested-action { background: #1459d9; color: #ffffff; }
-.rail { padding: 6px; }
+.side { background: alpha(currentColor, 0.07); }
+.rail { padding: 10px; }
 .rail button { min-width: 64px; padding: 10px 4px; border-radius: 18px; font-size: 11px; font-weight: 600; background: none; }
 .rail button:checked { background: alpha(#1459d9, 0.14); color: #3584e4; }
 .total { font-size: 40px; font-weight: 600; }
-.card-box { background: alpha(#1459d9, 0.08); border-radius: 20px; padding: 18px; }
-progressbar.share trough, progressbar.share progress { min-height: 8px; border-radius: 4px; border: none; }
+.hero { background: #1459d9; color: #ffffff; border-radius: 24px; padding: 22px; }
+.dot { background: alpha(#1459d9, 0.14); color: #3584e4; border-radius: 999px; min-width: 40px; min-height: 40px; }
+progressbar.share trough, progressbar.share progress { min-height: 4px; border-radius: 2px; border: none; }
 progressbar.share progress { background: #1459d9; }
-progressbar.day trough, progressbar.day progress { min-width: 6px; border-radius: 3px; border: none; }
-progressbar.day trough { background: alpha(#1459d9, 0.10); }
-progressbar.day progress { background: #1459d9; }
+progressbar.day trough, progressbar.day progress { min-width: 8px; border-radius: 4px; border: none; }
+progressbar.day trough { background: alpha(#ffffff, 0.18); }
+progressbar.day progress { background: #ffffff; }
 .qr-frame { background: #ffffff; border-radius: 24px; padding: 16px; }
 """
 
@@ -384,8 +386,12 @@ class Win(Adw.ApplicationWindow):
             self.tabs[name] = tab
             rail.append(tab)
         self.stack.connect("notify::visible-child-name", lambda s, _: self.tabs[s.get_visible_child_name()].set_active(True))
+        rail.set_vexpand(True)
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        side.add_css_class("side")
+        side.append(rail)
         body = Gtk.Box()
-        body.append(rail)
+        body.append(side)
         body.append(self.stack)
         view.set_content(body)
 
@@ -463,30 +469,45 @@ class Win(Adw.ApplicationWindow):
         today = datetime.date.today()
         self.range = [today, today]
         self.usage_key = None
-        self.series = []
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        title = Gtk.Label(label="Usage", xalign=0)
+        head = Gtk.Box()
+        title = Gtk.Label(label="Usage", xalign=0, hexpand=True)
         title.add_css_class("heading")
-        box.append(title)
-        pick = Gtk.Box(spacing=8, homogeneous=True)
-        self.date_buttons = []
-        for index in (0, 1):
+        head.append(title)
+        pick = Gtk.Box(spacing=12, margin_top=8, margin_bottom=8, margin_start=8, margin_end=8)
+        self.calendars = []
+        for index, label in enumerate(("From", "To")):
+            column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            column.append(Gtk.Label(label=label, xalign=0))
             calendar = Gtk.Calendar()
-            button = Gtk.MenuButton(popover=Gtk.Popover(child=calendar))
             calendar.connect("day-selected", self.on_date, index)
-            self.date_buttons.append(button)
-            pick.append(button)
-        box.append(pick)
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        card.add_css_class("card-box")
+            column.append(calendar)
+            self.calendars.append(calendar)
+            pick.append(column)
+        self.period = Gtk.MenuButton(popover=Gtk.Popover(child=pick), always_show_arrow=True)
+        self.period.add_css_class("pill")
+        head.append(self.period)
+        box.append(head)
+        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        hero.add_css_class("hero")
         self.total = Gtk.Label(xalign=0)
         self.total.add_css_class("total")
-        self.split = Gtk.Label(xalign=0)
-        self.chart = Gtk.Box(spacing=3, homogeneous=True, margin_top=10, height_request=110)
-        for widget in (self.total, self.split, self.chart):
-            card.append(widget)
-        box.append(card)
-        self.shares = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin_top=6)
+        stats = Gtk.Box(spacing=32)
+        self.stats = []
+        for label in ("Download", "Upload"):
+            column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            column.append(Gtk.Label(label=label, xalign=0))
+            amount = Gtk.Label(xalign=0)
+            amount.add_css_class("title-3")
+            column.append(amount)
+            self.stats.append(amount)
+            stats.append(column)
+        self.chart = Gtk.Box(spacing=3, homogeneous=True, height_request=96)
+        for widget in (self.total, stats, self.chart):
+            hero.append(widget)
+        box.append(hero)
+        self.shares = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.shares.add_css_class("boxed-list")
         box.append(self.shares)
         self.show_dates()
         return box
@@ -496,19 +517,19 @@ class Win(Adw.ApplicationWindow):
         self.range[index] = datetime.date(d.get_year(), d.get_month(), d.get_day_of_month())
         if self.range[0] > self.range[1]:
             self.range[1 - index] = self.range[index]
-        self.date_buttons[index].popdown()
         self.show_dates()
         self.refresh_usage()
 
     def show_dates(self):
-        for button, label, day in zip(self.date_buttons, ("From", "To"), self.range):
-            button.set_label(f"{label}  {day.day} {day.strftime('%b')}")
+        first, last = (f"{d.day} {d.strftime('%b')}" for d in self.range)
+        today = datetime.date.today()
+        self.period.set_label("Today" if self.range == [today, today] else (first if first == last else f"{first} \u2013 {last}"))
 
     def refresh_usage(self):
         data = usage_data()
         first, last = self.range
         totals = usage_range(data["days"], first, last)
-        names = {**data["names"], **self.names}
+        names = {**data["names"], **{mac: name for mac, name in self.names.items() if name}}
         key = (first, last, tuple(sorted(totals.items())), tuple(sorted(names.items())))
         if key == self.usage_key:
             return
@@ -516,37 +537,48 @@ class Win(Adw.ApplicationWindow):
         up = sum(v[0] for v in totals.values())
         down = sum(v[1] for v in totals.values())
         self.total.set_text(size(up + down))
-        self.split.set_text(traffic((up, down)))
+        self.stats[0].set_text(size(down))
+        self.stats[1].set_text(size(up))
         count = (last - first).days + 1
-        self.series = [sum(u + d for u, d in data["days"].get((first + datetime.timedelta(i)).isoformat(), {}).values()) for i in range(count)] if 1 < count <= 366 else []
-        self.chart.set_visible(bool(self.series))
+        series = [sum(u + d for u, d in data["days"].get((first + datetime.timedelta(i)).isoformat(), {}).values()) for i in range(count)] if 1 < count <= 62 else []
+        self.chart.set_visible(bool(series))
         while bar := self.chart.get_first_child():
             self.chart.remove(bar)
-        for i, amount in enumerate(self.series):
+        for i, amount in enumerate(series):
             bar = Gtk.ProgressBar(orientation=Gtk.Orientation.VERTICAL, inverted=True, halign=Gtk.Align.CENTER)
             bar.add_css_class("day")
-            bar.set_fraction(amount / (max(self.series) or 1))
+            bar.set_fraction(amount / (max(series) or 1))
             day = first + datetime.timedelta(i)
             bar.set_tooltip_text(f"{day.day} {day.strftime('%b')}: {size(amount)}")
             self.chart.append(bar)
         while child := self.shares.get_first_child():
             self.shares.remove(child)
+        self.shares.set_visible(bool(totals))
         for mac, pair in sorted(totals.items(), key=lambda item: -sum(item[1])):
-            head = Gtk.Box(spacing=8)
-            name = Gtk.Label(label=names.get(mac) or mac, xalign=0, hexpand=True)
-            name.set_ellipsize(3)
+            line = Gtk.Box(spacing=14, margin_top=12, margin_bottom=12, margin_start=14, margin_end=14)
+            line.append(self.badge())
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True, valign=Gtk.Align.CENTER)
+            top = Gtk.Box(spacing=8)
+            name = Gtk.Label(label=names.get(mac) or "Unknown device", xalign=0, hexpand=True, ellipsize=3)
             amount = Gtk.Label(label=size(sum(pair)))
             amount.add_css_class("heading")
-            head.append(name)
-            head.append(amount)
+            top.append(name)
+            top.append(amount)
+            detail = Gtk.Label(label=f"{mac}   {traffic(pair)}", xalign=0, ellipsize=3)
+            detail.add_css_class("caption")
+            detail.add_css_class("dim-label")
             bar = Gtk.ProgressBar(fraction=sum(pair) / max(up + down, 1))
             bar.add_css_class("share")
-            detail = Gtk.Label(label=traffic(pair), xalign=0)
-            detail.add_css_class("caption")
-            item = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-            for widget in (head, bar, detail):
-                item.append(widget)
-            self.shares.append(item)
+            for widget in (top, detail, bar):
+                text.append(widget)
+            line.append(text)
+            self.shares.append(Gtk.ListBoxRow(child=line, activatable=False))
+
+    def badge(self):
+        icon = Gtk.Image.new_from_icon_name("ap-routr-devices-symbolic")
+        icon.add_css_class("dot")
+        icon.set_valign(Gtk.Align.CENTER)
+        return icon
 
     def build_settings(self):
         grp = Adw.PreferencesGroup(title="Network")
@@ -582,6 +614,17 @@ class Win(Adw.ApplicationWindow):
                     target=helper, args=("opt", k, "1" if r.get_active() else "0"), daemon=True).start())
                 group.add(row)
             groups.append(group)
+
+        dns = Adw.PreferencesGroup(title="DNS", description="IP addresses or a Private DNS hostname. Leave empty for automatic.")
+        entry = Adw.EntryRow(title="DNS server", show_apply_button=True)
+        try:
+            with open("/etc/ap-routr/dns") as f:
+                entry.set_text(f.read())
+        except OSError:
+            pass
+        entry.connect("apply", lambda r: self.act("Applying DNS...", lambda v=r.get_text(): helper("dns", v)))
+        dns.add(entry)
+        groups.append(dns)
 
         fix = Adw.PreferencesGroup(title="Maintenance")
         self.wifi_row = mkrow("Internet source", "Checking...")
@@ -865,6 +908,7 @@ class Win(Adw.ApplicationWindow):
             row = self.dev_rows.get(mac)
             if row is None:
                 row = mkrow("", cb=lambda m=mac: self.open_device(m), icon="go-next-symbolic")
+                row.add_prefix(self.badge())
                 self.dev_group.add(row)
                 self.dev_rows[mac] = row
             row.set_title(esc(self.names.get(mac) or "Unknown device"))

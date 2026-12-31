@@ -161,6 +161,10 @@ contents:
     dst: /usr/share/icons/hicolor/symbolic/apps/ap-routr-settings-symbolic.svg
     file_info:
       mode: 0644
+  - src: src/dot
+    dst: /usr/lib/ap-routr/dot
+    file_info:
+      mode: 0755
 scripts:
   postinstall: packaging/postinstall.sh
   preremove: packaging/preremove.sh

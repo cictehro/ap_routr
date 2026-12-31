@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+import queue, socket, socketserver, ssl, struct, sys
+
+host = sys.argv[1]
+port = int(sys.argv[2]) if len(sys.argv) > 2 else 853
+context = ssl.create_default_context()
+idle = queue.SimpleQueue()
+
+def connect():
+    return context.wrap_socket(socket.create_connection((host, port), timeout=4), server_hostname=host)
+
+def read(conn, size):
+    data = b""
+    while len(data) < size:
+        chunk = conn.recv(size - len(data))
+        if not chunk:
+            raise OSError("closed")
+        data += chunk
+    return data
+
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        query, sock = self.request
+        for fresh in (False, True):
+            conn = None
+            try:
+                if not fresh:
+                    try:
+                        conn = idle.get_nowait()
+                    except queue.Empty:
+                        pass
+                conn = conn or connect()
+                conn.sendall(struct.pack("!H", len(query)) + query)
+                reply = read(conn, struct.unpack("!H", read(conn, 2))[0])
+                if reply[:2] != query[:2]:
+                    raise OSError("mismatched reply")
+            except OSError as e:
+                if conn:
+                    conn.close()
+                if fresh:
+                    print(f"{host}: {e}", flush=True)
+                continue
+            idle.put(conn)
+            sock.sendto(reply, self.client_address)
+            return
+
+class Server(socketserver.ThreadingUDPServer):
+    daemon_threads = True
+    max_packet_size = 65535
+
+Server(("127.0.0.1", 5354), Handler).serve_forever()
