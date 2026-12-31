@@ -23,9 +23,8 @@ The first password is random. You can see and change it in the app.
 
 - Fedora, openSUSE Tumbleweed, Ubuntu 24.04+, Debian 13+ and Arch, on x86_64
 - NetworkManager
-- A Wi-Fi card that can be connected and host at the same time
-
-Built and used on Fedora with an Intel 7265. Other distributions and cards are not tested on real hardware yet.
+- A Wi-Fi card that supports AP mode
+Built and used on Fedora running Intel. Other distros and cards are not guaranteed.
 
 ## Updates
 
