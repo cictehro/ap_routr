@@ -8,6 +8,7 @@ LOG=/var/log/ap-routr.log
 SSID=
 PASS=
 HIDDEN=0
+SEC=wpa2
 WANT=$ETC/want
 export LC_ALL=C.UTF-8
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -42,7 +43,7 @@ if [ "$1" = status ]; then
 fi
 
 save_conf() {
-  printf 'SSID=%q\nPASS=%q\nHIDDEN=%q\n' "$SSID" "$PASS" "$HIDDEN" > "$CONF"
+  printf 'SSID=%q\nPASS=%q\nHIDDEN=%q\nSEC=%q\n' "$SSID" "$PASS" "$HIDDEN" "$SEC" > "$CONF"
   chmod 600 "$CONF"
 }
 
@@ -305,7 +306,7 @@ write_conf() {
     printf '%s\n' "interface=ap0" "driver=nl80211" "ctrl_interface=$RUN/ctrl" "ctrl_interface_group=0"
     printf '%s\n' "ssid2=$hex" "utf8_ssid=1" "beacon_int=100"
     printf '%s\n' "ignore_broadcast_ssid=$HIDDEN" "ap_isolate=0"
-    printf '%s\n' "wpa=2" "wpa_passphrase=$PASS" "wpa_key_mgmt=WPA-PSK" "wpa_pairwise=CCMP" "rsn_pairwise=CCMP"
+    security_conf
     if [ "$BAND5" = 1 ]; then
       printf '%s\n' "hw_mode=a" "channel=$G_CH" "ieee80211n=1" "wmm_enabled=1" "ieee80211ac=1" "vht_oper_chwidth=$G_W"
       [ -n "$G_HT" ] && printf '%s\n' "ht_capab=$G_HT"
@@ -427,6 +428,15 @@ dns_conf() {
   else
     for s in $(tr ',' ' ' < "$ETC/dns"); do echo "server=$s"; done
   fi
+}
+
+security_conf() {
+  case $SEC in
+    open) ;;
+    wpa3) printf '%s\n' "wpa=2" "wpa_key_mgmt=SAE" "rsn_pairwise=CCMP" "ieee80211w=2" "sae_pwe=2" "sae_password=$PASS" ;;
+    mixed) printf '%s\n' "wpa=2" "wpa_key_mgmt=WPA-PSK SAE" "rsn_pairwise=CCMP" "ieee80211w=1" "sae_require_mfp=1" "sae_pwe=2" "wpa_passphrase=$PASS" ;;
+    *) printf '%s\n' "wpa=2" "wpa_passphrase=$PASS" "wpa_key_mgmt=WPA-PSK" "wpa_pairwise=CCMP" "rsn_pairwise=CCMP" ;;
+  esac
 }
 
 start_ap() {
@@ -555,7 +565,7 @@ PY
       ap_up || { CMD=start; start_ap; }
     fi
     ;;
-  get) echo "$SSID"; echo "$PASS"; echo "$HIDDEN" ;;
+  get) echo "$SSID"; echo "$PASS"; echo "$HIDDEN"; echo "$SEC" ;;
   leases) cat "$RUN/dnsmasq.leases" 2>/dev/null ;;
   kick)
     mac=$(echo "$2" | tr 'A-F' 'a-f')
@@ -582,10 +592,11 @@ PY
     n=$(printf %s "$2" | wc -c)
     p=${#3}
     if [ "$n" -lt 1 ] || [ "$n" -gt 32 ]; then echo "Name must be 1-32 bytes"; exit 1; fi
-    if [ "$p" -lt 8 ] || [ "$p" -gt 63 ]; then echo "Password must be 8-63 characters"; exit 1; fi
+    case "$5" in open|wpa2|wpa3|mixed) SEC=$5 ;; esac
+    if [ "$SEC" != open ] && { [ "$p" -lt 8 ] || [ "$p" -gt 63 ]; }; then echo "Password must be 8-63 characters"; exit 1; fi
     case "$4" in 1) HIDDEN=1 ;; *) HIDDEN=0 ;; esac
     SSID=$2
-    PASS=$3
+    if [ "$p" -ge 8 ] && [ "$p" -le 63 ]; then PASS=$3; fi
     save_conf
     echo "Saved"
     ;;

@@ -5,6 +5,7 @@ maintainer: cictehro <145049253+cictehro@users.noreply.github.com>
 description: Wi-Fi hotspot that shares the Wi-Fi connection you are already on
 homepage: https://github.com/cictehro/ap_routr
 depends:
+  - libssl3t64
   - hostapd
   - dnsmasq-base
   - iw

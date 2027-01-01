@@ -17,16 +17,16 @@ jobs:
         include:
           - target: fedora
             image: fedora:latest
-            setup: dnf install -y gcc make tar gzip curl python3 pkgconf-pkg-config libnl3-devel
+            setup: dnf install -y gcc make tar gzip curl python3 pkgconf-pkg-config libnl3-devel openssl-devel
           - target: suse
             image: opensuse/tumbleweed
-            setup: zypper --non-interactive install gcc make tar gzip curl python3 pkg-config libnl3-devel
+            setup: zypper --non-interactive install gcc make tar gzip curl python3 pkg-config libnl3-devel libopenssl-devel
           - target: debian
             image: ubuntu:24.04
-            setup: apt-get update && apt-get install -y gcc make curl ca-certificates python3 pkg-config libnl-3-dev libnl-genl-3-dev
+            setup: apt-get update && apt-get install -y gcc make curl ca-certificates python3 pkg-config libnl-3-dev libnl-genl-3-dev libssl-dev
           - target: arch
             image: archlinux:latest
-            setup: pacman -Syu --noconfirm gcc make tar gzip curl python pkgconf libnl
+            setup: pacman -Syu --noconfirm gcc make tar gzip curl python pkgconf libnl openssl
     steps:
       - run: ${{ matrix.setup }}
       - uses: actions/checkout@v4
