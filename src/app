@@ -42,6 +42,7 @@ progressbar.share progress { background: #1459d9; }
 progressbar.day trough, progressbar.day progress { min-width: 8px; border-radius: 4px; border: none; }
 progressbar.day trough { background: alpha(#ffffff, 0.18); }
 progressbar.day progress { background: #ffffff; }
+list.inner { background: transparent; }
 .qr-frame { background: #ffffff; border-radius: 24px; padding: 16px; }
 """
 
@@ -563,8 +564,15 @@ class Win(Adw.ApplicationWindow):
         self.sec_row.set_model(Gtk.StringList.new(list(SECURITY_NAMES)))
         self.sec_row.set_selected(1)
         self.sec_row.connect("notify::selected", self.on_security)
-        self.fade = None
-        for row in (self.name_row, self.pass_row, self.sec_row, self.mode_row):
+        inner = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        inner.add_css_class("inner")
+        inner.append(self.pass_row)
+        self.pass_reveal = Gtk.Revealer(child=inner, reveal_child=True, transition_duration=320,
+                                        transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN)
+        self.pass_slot = Adw.PreferencesRow(child=self.pass_reveal, activatable=False, focusable=False)
+        self.pass_reveal.connect("notify::child-revealed", lambda r, _: (
+            not r.get_child_revealed() and not r.get_reveal_child() and self.pass_slot.set_visible(False)))
+        for row in (self.name_row, self.pass_slot, self.sec_row, self.mode_row):
             grp.add(row)
         self.save = mkbtn("Save", self.on_save, "suggested-action")
         self.save.add_css_class("pill")
@@ -689,21 +697,11 @@ class Win(Adw.ApplicationWindow):
 
     def on_security(self, *_):
         hide = self.security() == "open"
-        row = self.pass_row
-        if self.fade:
-            self.fade.pause()
         self.sec_row.set_subtitle("Anyone nearby can join" if hide else "")
-        if self.filling:
-            row.set_visible(not hide)
-            row.set_opacity(1)
-        else:
-            if not hide and not row.get_visible():
-                row.set_opacity(0)
-                row.set_visible(True)
-            self.fade = Adw.TimedAnimation.new(row, row.get_opacity(), 0 if hide else 1, 180,
-                                               Adw.PropertyAnimationTarget.new(row, "opacity"))
-            self.fade.connect("done", lambda _: hide and row.set_visible(False))
-            self.fade.play()
+        self.pass_reveal.set_transition_duration(0 if self.filling else 320)
+        if not hide or self.filling:
+            self.pass_slot.set_visible(not hide)
+        self.pass_reveal.set_reveal_child(not hide)
         self.check_save()
 
     def apply_cfg(self, n, p, h, sec):
