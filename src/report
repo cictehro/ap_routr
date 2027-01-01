@@ -70,4 +70,5 @@ words = secrets()
 parts = [f"ap-routr debugging report, {time.strftime('%F %T %Z')}"]
 for title, command in SECTIONS:
     parts.append(f"\n=== {title} ===\n{sh(command)}")
-print(clean("\n".join(parts), words)[-200000:])
+text = clean("\n".join(parts), words)
+print(text if len(text) <= 200000 else text[:20000] + "\n...\n" + text[-179000:])

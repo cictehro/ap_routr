@@ -4,6 +4,8 @@ import os
 import re
 import sys
 import time
+import urllib.error
+import urllib.request
 import datetime
 import subprocess
 import threading
@@ -16,6 +18,7 @@ HELPER = "/usr/lib/ap-routr/helper"
 BLOCKED = "/etc/ap-routr/blocked"
 SECURITY = ("open", "wpa2", "wpa3", "mixed")
 SECURITY_NAMES = ("None", "WPA2", "WPA3", "WPA2 and WPA3")
+SHARE_URL = ""
 ISSUES = "https://github.com/cictehro/ap_routr/issues/new"
 esc = GLib.markup_escape_text
 
@@ -656,13 +659,43 @@ class Win(Adw.ApplicationWindow):
         for title, share in (("Copy debugging logs", False), ("Share with developer", True)):
             row = Adw.ActionRow(title=title, activatable=True)
             if share:
-                row.set_subtitle("Copies the logs and opens a public GitHub issue")
+                row.set_subtitle("Sends them privately" if SHARE_URL else "Copies the logs and opens a public GitHub issue")
             row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic" if share else "edit-copy-symbolic"))
             row.connect("activated", self.on_logs, share)
             grp.add(row)
         return grp
 
-    def on_logs(self, row, share):
+    def send_logs(self, row, report):
+        def work():
+            try:
+                request = urllib.request.Request(SHARE_URL + "/logs", report.encode(), {"Content-Type": "text/plain; charset=utf-8", "User-Agent": "ap-routr"})
+                urllib.request.urlopen(request, timeout=30).close()
+                error = ""
+            except urllib.error.HTTPError as e:
+                error = e.read().decode(errors="replace")[:200] or str(e)
+            except OSError as e:
+                error = str(getattr(e, "reason", e))
+            GLib.idle_add(done, error)
+
+        def done(error):
+            row.set_sensitive(True)
+            if error:
+                self.show_banner(f"Could not send the logs: {error}", True)
+            else:
+                self.toasts.add_toast(Adw.Toast.new("Logs sent"))
+            return False
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_logs(self, row, share, confirmed=False):
+        if share and SHARE_URL and not confirmed:
+            dialog = Adw.AlertDialog(heading="Send logs to developer?", body="Passwords and most identifying details are removed first.")
+            dialog.add_response("cancel", "Cancel")
+            dialog.add_response("send", "Send")
+            dialog.set_response_appearance("send", Adw.ResponseAppearance.SUGGESTED)
+            dialog.connect("response", lambda _, answer: answer == "send" and self.on_logs(row, share, True))
+            dialog.present(self)
+            return
         row.set_sensitive(False)
         self.toasts.add_toast(Adw.Toast.new("Collecting logs..."))
 
@@ -670,6 +703,10 @@ class Win(Adw.ApplicationWindow):
             row.set_sensitive(True)
             if rc:
                 self.show_banner(out or "Could not collect logs", True)
+                return False
+            if share and SHARE_URL:
+                row.set_sensitive(False)
+                self.send_logs(row, out)
                 return False
             self.copy(out, "Logs")
             if share:

@@ -180,8 +180,15 @@ stop_ap() {
   fi
   d=$(cat "$RUN/dev" 2>/dev/null)
   w=$(wdev)
-  systemctl stop hotspot-ap.service hotspot-dns.service hotspot-dot.service 2>/dev/null
-  systemctl reset-failed hotspot-ap.service hotspot-dns.service hotspot-dot.service 2>/dev/null
+  local u
+  for u in hotspot-ap hotspot-dns hotspot-dot; do
+    systemctl stop "$u.service" 2>/dev/null
+    if systemctl is-active --quiet "$u.service"; then
+      log "$u did not stop, killing it"
+      systemctl kill --signal=KILL "$u.service" 2>/dev/null
+    fi
+    systemctl reset-failed "$u.service" 2>/dev/null
+  done
   [ -n "$d" ] && fw -D "$d" >/dev/null 2>&1
   [ -n "$w" ] && [ "$w" != "$d" ] && fw -D "$w" >/dev/null 2>&1
   ttl_off
@@ -533,7 +540,7 @@ PY
     rm -f "$RESUME"
     stop_sys
     if [ -e /run/hotspot-radio ]; then nmcli radio wifi off >/dev/null 2>&1; rm -f /run/hotspot-radio; fi
-    if ap_up || [ -n "$(sys_ap)" ]; then echo "Failed to stop"; exit 1; fi
+    if ap_up || [ -n "$(sys_ap)" ] || systemctl is-active --quiet hotspot-ap.service || systemctl is-active --quiet hotspot-dns.service; then log "stop failed"; echo "Failed to stop"; exit 1; fi
     echo "Stopped"
     ;;
   init) ;;
