@@ -31,7 +31,3 @@ Built and tested on Fedora running Intel. Other distros and cards not guaranteed
 ## Updates
 
 The app checks GitHub once a day and installs new releases. You can turn that off in Settings.
-
-## Coming from the old script install
-
-Install the package, then run `sudo /usr/lib/ap-routr/migrate`. Your name, password and settings move over.
