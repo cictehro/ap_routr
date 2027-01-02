@@ -9,6 +9,7 @@ SSID=
 PASS=
 HIDDEN=0
 SEC=wpa2
+MAXSTA=
 WANT=$ETC/want
 export LC_ALL=C.UTF-8
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -43,7 +44,7 @@ if [ "$1" = status ]; then
 fi
 
 save_conf() {
-  printf 'SSID=%q\nPASS=%q\nHIDDEN=%q\nSEC=%q\n' "$SSID" "$PASS" "$HIDDEN" "$SEC" > "$CONF"
+  printf 'SSID=%q\nPASS=%q\nHIDDEN=%q\nSEC=%q\nMAXSTA=%q\n' "$SSID" "$PASS" "$HIDDEN" "$SEC" "$MAXSTA" > "$CONF"
   chmod 600 "$CONF"
 }
 
@@ -189,6 +190,11 @@ stop_ap() {
     fi
     systemctl reset-failed "$u.service" 2>/dev/null
   done
+  if pkill -KILL -f "^[^ ]*(hostapd|dnsmasq) .*$RUN/(hostapd|dnsmasq)[.]conf" 2>/dev/null; then
+    log "killed a leftover hostapd or dnsmasq"
+    sleep 1
+    systemctl reset-failed hotspot-ap.service hotspot-dns.service 2>/dev/null
+  fi
   [ -n "$d" ] && fw -D "$d" >/dev/null 2>&1
   [ -n "$w" ] && [ "$w" != "$d" ] && fw -D "$w" >/dev/null 2>&1
   ttl_off
@@ -314,6 +320,7 @@ write_conf() {
     printf '%s\n' "ssid2=$hex" "utf8_ssid=1" "beacon_int=100"
     printf '%s\n' "ignore_broadcast_ssid=$HIDDEN" "ap_isolate=0"
     security_conf
+    [ -z "$MAXSTA" ] || echo "max_num_sta=$MAXSTA"
     if [ "$BAND5" = 1 ]; then
       printf '%s\n' "hw_mode=a" "channel=$G_CH" "ieee80211n=1" "wmm_enabled=1" "ieee80211ac=1" "vht_oper_chwidth=$G_W"
       [ -n "$G_HT" ] && printf '%s\n' "ht_capab=$G_HT"
@@ -383,13 +390,17 @@ try_variant() {
   if dns_hosted; then
     systemd-run --quiet --unit=hotspot-dot --collect $LIB/dot "$(cat "$ETC/dns")" >/dev/null 2>&1
   fi
-  systemd-run --quiet --unit=hotspot-dns --collect --property=KillMode=mixed --property=TimeoutStopSec=10 $LIB/run dnsmasq >/dev/null 2>&1
+  if ! err=$(systemd-run --quiet --unit=hotspot-dns --collect --property=KillMode=mixed --property=TimeoutStopSec=10 $LIB/run dnsmasq 2>&1); then
+    STEP="dnsmasq"; WHY=$err; return 1
+  fi
   sleep 1
   if ! systemctl is-active --quiet hotspot-dns.service; then
     STEP="dnsmasq"; WHY=$(journalctl -u hotspot-dns.service -n 4 --no-pager -o cat 2>/dev/null | tr '\n' ' ')
     return 1
   fi
-  systemd-run --quiet --unit=hotspot-ap --collect --property=KillMode=mixed --property=TimeoutStopSec=15 $LIB/run hostapd >/dev/null 2>&1
+  if ! err=$(systemd-run --quiet --unit=hotspot-ap --collect --property=KillMode=mixed --property=TimeoutStopSec=15 $LIB/run hostapd 2>&1); then
+    STEP="hostapd"; WHY=$err; return 1
+  fi
   st=
   for i in $(seq 1 20); do
     systemctl is-active --quiet hotspot-ap.service || break
@@ -572,7 +583,7 @@ PY
       ap_up || { CMD=start; start_ap; }
     fi
     ;;
-  get) echo "$SSID"; echo "$PASS"; echo "$HIDDEN"; echo "$SEC" ;;
+  get) echo "$SSID"; echo "$PASS"; echo "$HIDDEN"; echo "$SEC"; echo "$MAXSTA" ;;
   leases) cat "$RUN/dnsmasq.leases" 2>/dev/null ;;
   kick)
     mac=$(echo "$2" | tr 'A-F' 'a-f')
@@ -600,6 +611,10 @@ PY
     p=${#3}
     if [ "$n" -lt 1 ] || [ "$n" -gt 32 ]; then echo "Name must be 1-32 bytes"; exit 1; fi
     case "$5" in open|wpa2|wpa3|mixed) SEC=$5 ;; esac
+    if [ $# -ge 6 ]; then
+      if [ -n "$6" ] && ! { [[ $6 =~ ^[1-9][0-9]{0,3}$ ]] && [ "$6" -le 2007 ]; }; then echo "Maximum devices must be 1 to 2007, or blank"; exit 1; fi
+      MAXSTA=$6
+    fi
     if [ "$SEC" != open ] && { [ "$p" -lt 8 ] || [ "$p" -gt 63 ]; }; then echo "Password must be 8-63 characters"; exit 1; fi
     case "$4" in 1) HIDDEN=1 ;; *) HIDDEN=0 ;; esac
     SSID=$2

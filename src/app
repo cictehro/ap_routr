@@ -18,7 +18,7 @@ HELPER = "/usr/lib/ap-routr/helper"
 BLOCKED = "/etc/ap-routr/blocked"
 SECURITY = ("open", "wpa2", "wpa3", "mixed")
 SECURITY_NAMES = ("None", "WPA2", "WPA3", "WPA2 and WPA3")
-SHARE_URL = ""
+SHARE_URL = "https://aproutr.proxyroute.workers.dev"
 ISSUES = "https://github.com/cictehro/ap_routr/issues/new"
 esc = GLib.markup_escape_text
 
@@ -263,7 +263,7 @@ def nm_job(was_up):
 
 
 def save_job(name, pw, hidden, was_up):
-    rc, out = helper("set", name, pw, "1" if hidden else "0", sec)
+    rc, out = helper("set", name, pw, "1" if hidden else "0", sec, most)
     if rc != 0 or not was_up:
         return rc, out
     rc2, out2 = start_job()
@@ -575,7 +575,9 @@ class Win(Adw.ApplicationWindow):
         self.pass_slot = Adw.PreferencesRow(child=self.pass_reveal, activatable=False, focusable=False)
         self.pass_reveal.connect("notify::child-revealed", lambda r, _: (
             not r.get_child_revealed() and not r.get_reveal_child() and self.pass_slot.set_visible(False)))
-        for row in (self.name_row, self.pass_slot, self.sec_row, self.mode_row):
+        self.max_row = Adw.EntryRow(title="Maximum devices (blank for default)", input_purpose=Gtk.InputPurpose.DIGITS)
+        self.max_row.connect("changed", self.check_save)
+        for row in (self.name_row, self.pass_slot, self.sec_row, self.mode_row, self.max_row):
             grp.add(row)
         self.save = mkbtn("Save", self.on_save, "suggested-action")
         self.save.add_css_class("pill")
@@ -634,7 +636,7 @@ class Win(Adw.ApplicationWindow):
     def show_qr(self):
         if not self.cfg:
             return
-        n, p, h, sec = self.cfg
+        n, p, h, sec = self.cfg[:4]
         texture = qr_texture(qr_payload(n, p, h, sec))
         if not texture:
             self.show_banner("QR code needs the qrencode package.", True)
@@ -725,9 +727,9 @@ class Win(Adw.ApplicationWindow):
         except Exception:
             return
         lines = r.stdout.split("\n")
-        if r.returncode == 0 and len(lines) >= 4:
+        if r.returncode == 0 and len(lines) >= 5:
             sec = lines[3] if lines[3] in SECURITY else "wpa2"
-            GLib.idle_add(self.apply_cfg, lines[0], lines[1], lines[2] == "1", sec)
+            GLib.idle_add(self.apply_cfg, lines[0], lines[1], lines[2] == "1", sec, lines[4])
 
     def security(self):
         return SECURITY[self.sec_row.get_selected()]
@@ -741,12 +743,13 @@ class Win(Adw.ApplicationWindow):
         self.pass_reveal.set_reveal_child(not hide)
         self.check_save()
 
-    def apply_cfg(self, n, p, h, sec):
-        self.cfg = (n, p, h, sec)
+    def apply_cfg(self, n, p, h, sec, most):
+        self.cfg = (n, p, h, sec, most)
         self.filling = True
         self.mode_row.set_selected(1 if h else 0)
         self.name_row.set_text(n)
         self.pass_row.set_text(p)
+        self.max_row.set_text(most)
         self.sec_row.set_selected(SECURITY.index(sec))
         self.on_security()
         self.filling = False
@@ -754,14 +757,14 @@ class Win(Adw.ApplicationWindow):
         return False
 
     def check_save(self, *_):
-        now = (self.name_row.get_text(), self.pass_row.get_text(), self.mode_row.get_selected() == 1, self.security())
+        now = (self.name_row.get_text(), self.pass_row.get_text(), self.mode_row.get_selected() == 1, self.security(), self.max_row.get_text().strip())
         self.save.set_sensitive(bool(self.cfg) and not self.busy and not self.filling and now != self.cfg)
 
     def update_connect(self):
         if not self.cfg:
             return
         self.check_save()
-        n, p, h, sec = self.cfg
+        n, p, h, sec = self.cfg[:4]
         self.home_pass.set_visible(sec != "open")
         self.name_value.set_text(n)
         self.pass_value.set_text(p if self.revealed else "\u2022" * 8)
@@ -840,6 +843,10 @@ class Win(Adw.ApplicationWindow):
             self.show_banner("Name must be at most 32 bytes", True)
             return
         sec = self.security()
+        most = self.max_row.get_text().strip()
+        if most and not (re.fullmatch(r"[1-9][0-9]{0,3}", most) and int(most) <= 2007):
+            self.show_banner("Maximum devices must be 1 to 2007, or blank", True)
+            return
         if sec != "open" and not 8 <= len(pw) <= 63:
             self.show_banner("Password must be 8-63 characters", True)
             return
@@ -847,7 +854,7 @@ class Win(Adw.ApplicationWindow):
 
         def after(rc, out):
             if out.startswith("Saved"):
-                self.cfg = (name, pw, hidden, sec)
+                self.cfg = (name, pw, hidden, sec, most)
                 self.update_connect()
 
         self.act("Saving...", lambda: save_job(name, pw, hidden, was), after)
