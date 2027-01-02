@@ -28,7 +28,7 @@ export default class HotspotExtension extends Extension {
     }
 
     _sync() {
-        if (this._closed.query_exists(null))
+        if (this._closed.query_exists(null) || !GLib.file_test(HELPER, GLib.FileTest.EXISTS))
             this._hide();
         else if (!this._button)
             this._show();

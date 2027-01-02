@@ -262,8 +262,8 @@ def nm_job(was_up):
     return rc2, out + "\n" + out2
 
 
-def save_job(name, pw, hidden, was_up):
-    rc, out = helper("set", name, pw, "1" if hidden else "0", sec, most)
+def save_job(name, pw, hidden, sec, was_up):
+    rc, out = helper("set", name, pw, "1" if hidden else "0", sec)
     if rc != 0 or not was_up:
         return rc, out
     rc2, out2 = start_job()
@@ -409,7 +409,7 @@ class Win(Adw.ApplicationWindow):
 
     def watch(self, command):
         try:
-            p = subprocess.Popen(["stdbuf", "-oL", *command], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            p = subprocess.Popen(["setpriv", "--pdeathsig", "TERM", "stdbuf", "-oL", *command], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         except OSError:
             return
         self.connect("close-request", lambda _: p.terminate())
@@ -575,9 +575,7 @@ class Win(Adw.ApplicationWindow):
         self.pass_slot = Adw.PreferencesRow(child=self.pass_reveal, activatable=False, focusable=False)
         self.pass_reveal.connect("notify::child-revealed", lambda r, _: (
             not r.get_child_revealed() and not r.get_reveal_child() and self.pass_slot.set_visible(False)))
-        self.max_row = Adw.EntryRow(title="Maximum devices (blank for default)", input_purpose=Gtk.InputPurpose.DIGITS)
-        self.max_row.connect("changed", self.check_save)
-        for row in (self.name_row, self.pass_slot, self.sec_row, self.mode_row, self.max_row):
+        for row in (self.name_row, self.pass_slot, self.sec_row, self.mode_row):
             grp.add(row)
         self.save = mkbtn("Save", self.on_save, "suggested-action")
         self.save.add_css_class("pill")
@@ -603,6 +601,8 @@ class Win(Adw.ApplicationWindow):
                 row.connect("notify::active", lambda r, _, k=key: threading.Thread(
                     target=helper, args=("opt", k, "1" if r.get_active() else "0"), daemon=True).start())
                 group.add(row)
+            if title == "Sharing":
+                group.add(self.limit_row())
             groups.append(group)
 
         dns = Adw.PreferencesGroup(title="DNS", description="IP addresses or a Private DNS hostname. Leave empty for automatic.")
@@ -626,7 +626,58 @@ class Win(Adw.ApplicationWindow):
             row.add_suffix(button)
             self.buttons.append(button)
             fix.add(row)
+        remove = mkrow("Uninstall", "Remove this app from the laptop")
+        button = mkbtn("Uninstall", self.on_uninstall, "destructive-action")
+        remove.add_suffix(button)
+        self.buttons.append(button)
+        fix.add(remove)
         self.add_page("settings", "Settings", "preferences-system-symbolic", groups + [fix, self.support()])
+
+    def limit_row(self):
+        row = Adw.ActionRow(title="Maximum devices", subtitle="Leave empty for the default")
+        self.max_entry = Gtk.Entry(placeholder_text="Default", input_purpose=Gtk.InputPurpose.DIGITS,
+                                   max_length=4, width_chars=7, max_width_chars=7, xalign=1, valign=Gtk.Align.CENTER)
+        self.max_entry.connect("activate", lambda _: self.save_limit())
+        focus = Gtk.EventControllerFocus()
+        focus.connect("leave", lambda _: self.save_limit())
+        self.max_entry.add_controller(focus)
+        row.add_suffix(self.max_entry)
+        row.set_activatable_widget(self.max_entry)
+        return row
+
+    def save_limit(self):
+        most = self.max_entry.get_text().strip()
+        if not self.cfg or self.busy or most == self.cfg[4]:
+            return
+        if most and not (re.fullmatch(r"[1-9][0-9]{0,3}", most) and int(most) <= 2007):
+            self.show_banner("Maximum devices must be 1 to 2007, or empty", True)
+            return
+
+        def after(rc, out):
+            if rc == 0:
+                self.cfg = self.cfg[:4] + (most,)
+
+        self.act("Applying limit...", lambda: helper("max", most), after)
+
+    def on_uninstall(self, _):
+        dialog = Adw.AlertDialog(heading="Uninstall Hotspot?", body="The hotspot stops and the app is removed. You can also delete its settings and usage history.")
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("keep", "Keep settings")
+        dialog.add_response("purge", "Remove everything")
+        dialog.set_response_appearance("purge", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def answer(_, choice):
+            if choice == "cancel":
+                return
+
+            def after(rc, out):
+                if rc == 0:
+                    GLib.timeout_add_seconds(3, lambda: self.get_application().quit())
+
+            self.act("Uninstalling...", lambda: helper("uninstall", choice), after)
+
+        dialog.connect("response", answer)
+        dialog.present(self)
 
     def on_reveal(self):
         self.revealed = not self.revealed
@@ -749,7 +800,7 @@ class Win(Adw.ApplicationWindow):
         self.mode_row.set_selected(1 if h else 0)
         self.name_row.set_text(n)
         self.pass_row.set_text(p)
-        self.max_row.set_text(most)
+        self.max_entry.set_text(most)
         self.sec_row.set_selected(SECURITY.index(sec))
         self.on_security()
         self.filling = False
@@ -757,8 +808,8 @@ class Win(Adw.ApplicationWindow):
         return False
 
     def check_save(self, *_):
-        now = (self.name_row.get_text(), self.pass_row.get_text(), self.mode_row.get_selected() == 1, self.security(), self.max_row.get_text().strip())
-        self.save.set_sensitive(bool(self.cfg) and not self.busy and not self.filling and now != self.cfg)
+        now = (self.name_row.get_text(), self.pass_row.get_text(), self.mode_row.get_selected() == 1, self.security())
+        self.save.set_sensitive(bool(self.cfg) and not self.busy and not self.filling and now != self.cfg[:4])
 
     def update_connect(self):
         if not self.cfg:
@@ -803,7 +854,10 @@ class Win(Adw.ApplicationWindow):
         self.controls(False)
 
         def work():
-            rc, out = job()
+            try:
+                rc, out = job()
+            except Exception as e:
+                rc, out = 1, f"Something went wrong: {e}"
             GLib.idle_add(self.done, rc, out, after)
 
         threading.Thread(target=work, daemon=True).start()
@@ -843,10 +897,6 @@ class Win(Adw.ApplicationWindow):
             self.show_banner("Name must be at most 32 bytes", True)
             return
         sec = self.security()
-        most = self.max_row.get_text().strip()
-        if most and not (re.fullmatch(r"[1-9][0-9]{0,3}", most) and int(most) <= 2007):
-            self.show_banner("Maximum devices must be 1 to 2007, or blank", True)
-            return
         if sec != "open" and not 8 <= len(pw) <= 63:
             self.show_banner("Password must be 8-63 characters", True)
             return
@@ -854,10 +904,10 @@ class Win(Adw.ApplicationWindow):
 
         def after(rc, out):
             if out.startswith("Saved"):
-                self.cfg = (name, pw, hidden, sec, most)
+                self.cfg = (name, pw, hidden, sec, self.cfg[4])
                 self.update_connect()
 
-        self.act("Saving...", lambda: save_job(name, pw, hidden, was), after)
+        self.act("Saving...", lambda: save_job(name, pw, hidden, sec, was), after)
 
     def poll_now(self):
         if not self.polling:

@@ -264,7 +264,7 @@ def usage():
 
 def watch():
     while True:
-        p = subprocess.Popen(["stdbuf", "-oL", "iw", "event"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        p = subprocess.Popen(["setpriv", "--pdeathsig", "TERM", "stdbuf", "-oL", "iw", "event"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         for line in p.stdout:
             if not line.startswith("ap") and ("disconnected" in line or "connected to" in line):
                 woken.set()

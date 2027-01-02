@@ -8,7 +8,7 @@ LOG=/var/log/ap-routr.log
 SSID=
 PASS=
 HIDDEN=0
-SEC=wpa2
+SEC=mixed
 MAXSTA=
 WANT=$ETC/want
 export LC_ALL=C.UTF-8
@@ -68,6 +68,10 @@ else
   SSID=$(default_name)
   PASS=$(random_pass)
   save_conf
+fi
+if [ ! -e "$ETC/sec-upgraded" ]; then
+  if [ "$SEC" = wpa2 ]; then SEC=mixed; save_conf; fi
+  : > "$ETC/sec-upgraded"
 fi
 [ -f "$BLOCK" ] || : > "$BLOCK"
 chmod 644 "$BLOCK"
@@ -494,8 +498,17 @@ start_ap() {
     fi
     summary="$summary [$v $STEP: ${WHY:0:90}]"
   done
+  if [ -z "$ok" ] && [ "$SEC" = mixed ]; then
+    log "WPA2 and WPA3 did not start, trying WPA2 only:$summary"
+    SEC=wpa2
+    for v in $order; do
+      if try_variant "$v"; then ok=1; break; fi
+      log "variant $v failed at $STEP: $WHY"
+    done
+  fi
   if [ -z "$ok" ]; then log "start failed:$summary"; stop_ap; unpin; echo "Failed to start:$summary"; exit 1; fi
   echo "$v" > "$VARIANT_FILE"
+  if [ -n "$summary" ] && grep -q '^SEC=mixed' "$CONF" && [ "$SEC" = wpa2 ]; then echo "Started with WPA2 only, this card did not accept WPA3."; fi
   rm -f "$RESUME"
   [ "$OFFLINE" = 1 ] && : > "$RUN/offline"
   sleep 1
@@ -519,7 +532,7 @@ CMD=$1
 UNITS="hotspot-keeper hotspot-portal ap-routr-update.timer"
 CLOSED=$ETC/closed
 
-case "$1" in dns|start|stop|restart-nm|ensure|drop|pause|yield|release) exec 9>/run/hotspot.lock; flock 9 ;; esac
+case "$1" in max|dns|start|stop|restart-nm|ensure|drop|pause|yield|release) exec 9>/run/hotspot.lock; flock 9 ;; esac
 
 case "$1" in
   start) start_ap; echo 1 > "$WANT" ;;
@@ -621,6 +634,24 @@ PY
     if [ "$p" -ge 8 ] && [ "$p" -le 63 ]; then PASS=$3; fi
     save_conf
     echo "Saved"
+    ;;
+  max)
+    if [ -n "$2" ] && ! { [[ $2 =~ ^[1-9][0-9]{0,3}$ ]] && [ "$2" -le 2007 ]; }; then echo "Maximum devices must be 1 to 2007, or empty"; exit 1; fi
+    MAXSTA=$2
+    save_conf
+    log "maximum devices set to ${2:-default}"
+    if ap_up; then CMD=start; start_ap; else echo "Saved"; fi
+    ;;
+  uninstall)
+    if command -v dnf >/dev/null; then remove="dnf remove -y ap-routr"
+    elif command -v zypper >/dev/null; then remove="zypper --non-interactive remove ap-routr"
+    elif command -v apt-get >/dev/null; then remove="apt-get remove -y ap-routr"
+    else remove="pacman -R --noconfirm ap-routr"; fi
+    extra=true
+    if [ "$2" = purge ]; then extra="rm -rf $ETC /var/log/ap-routr.log /var/log/ap-routr.log.1; groupdel hsportal"; fi
+    log "uninstall requested: $2"
+    systemd-run --quiet --collect --unit=ap-routr-uninstall /bin/bash -c "$remove && { $extra; true; }" || { echo "Could not start the uninstall"; exit 1; }
+    echo "Uninstalling. Log out and back in to clear the top-bar icon."
     ;;
   dns)
     v=$(printf %s "$2" | tr -s ', ' ' ' | sed 's/^ //; s/ $//')

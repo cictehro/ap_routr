@@ -26,6 +26,7 @@ fi
 systemctl reload NetworkManager
 systemctl enable hotspot-keeper hotspot-portal ap-routr-update.timer
 systemctl restart hotspot-keeper hotspot-portal
+pkill -P 1 -f '^iw event$'
 systemctl start ap-routr-update.timer
 for pid in $(pgrep -f '^(/usr/bin/)?python3 /usr/bin/ap-routr$'); do
   uid=$(stat -c %u "/proc/$pid")
